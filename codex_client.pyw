@@ -48,7 +48,7 @@ from PIL import Image, ImageTk
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 APP_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
-if str(APP_DIR) not in sys.path:
+if (not IS_FROZEN) and str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from codex_account_manager import NativeAccountManager, _atomic_write_json, redact_secrets
@@ -270,7 +270,7 @@ class CodexClientApp:
         self.account_mgr = NativeAccountManager()
         self.multi_mgr = CodexMultiInstanceManager()
         self._oauth_busy = False
-        self._latest_update_result: Optional[UpdateCheckResult] = None
+        self._update_dialog: Optional[tk.Toplevel] = None
 
         self.tray = SystemTrayIcon(
             icon_path=ICON_PATH,
@@ -311,8 +311,7 @@ class CodexClientApp:
         else:
             self._refresh_accounts_async(refresh_online=False)
 
-        if self.var_auto_check_update.get() and self.var_github_repo.get().strip():
-            self.root.after(4500, lambda: self._check_update_async(silent=True))
+        self.root.after(350, self._show_startup_update)
 
     def _s(self, px: int) -> int:
         return max(1, int(round(px * self.dpi_scale)))
@@ -1249,7 +1248,7 @@ class CodexClientApp:
         r3.pack(fill="x")
         _lbl(r3, "GitHub").pack(side="left")
         _entry(r3, self.var_github_repo, 28).pack(side="left", fill="x", expand=True, padx=(6, 8))
-        _chk(r3, "自动更新", self.var_auto_check_update).pack(side="left", padx=(0, 6))
+        _chk(r3, "启动时弹出更新", self.var_auto_check_update).pack(side="left", padx=(0, 6))
         SakuraAnimatedButton(
             r3, text="查更新", command=lambda: (dlg.destroy(), self._open_update_dialog()),
             kind="soft", anim_style="spin", width=self._s(62), height=self._s(26),
@@ -1305,14 +1304,9 @@ class CodexClientApp:
     # ------------------------------------------------------------------
     # GitHub 自动检查与一键更新弹窗
     # ------------------------------------------------------------------
-    def _check_update_async(self, silent: bool = True) -> None:
-        repo = self.var_github_repo.get().strip() or DEFAULT_GITHUB_REPO
-
-        def _worker() -> None:
-            res = check_github_update(repo=repo, current_version=APP_VERSION, is_frozen=IS_FROZEN)
-            self.events.put(("update_checked", (res, silent)))
-
-        threading.Thread(target=_worker, daemon=True).start()
+    def _show_startup_update(self) -> None:
+        if self.var_auto_check_update.get():
+            self._open_update_dialog(startup=True)
 
     def _confirm_update(self, parent) -> bool:
         if self._updating or self.is_busy_op:
@@ -1324,10 +1318,15 @@ class CodexClientApp:
         self._updating = True
         return True
 
-    def _open_update_dialog(self, preset_result: Optional[UpdateCheckResult] = None) -> None:
+    def _open_update_dialog(self, *, startup: bool = False) -> None:
         if self._updating:
             return
-        dlg = self._create_dialog("检查更新", modal=True)
+        if self._update_dialog is not None and self._update_dialog.winfo_exists():
+            self._update_dialog.deiconify()
+            self._update_dialog.lift()
+            return
+        dlg = self._create_dialog("检查更新", modal=not startup)
+        self._update_dialog = dlg
         wrap = tk.Frame(dlg, bg=PALETTE["bg"], padx=16, pady=14)
         wrap.pack(fill="both", expand=True)
 
@@ -1347,6 +1346,7 @@ class CodexClientApp:
         lbl_status = tk.Label(
             card,
             text="正在连接 GitHub 检查最新版本...",
+            wraplength=self._s(400),
             bg=PALETTE["card"],
             fg=PALETTE["title"],
             font=(FONT_FAMILY, 9, "bold"),
@@ -1375,7 +1375,7 @@ class CodexClientApp:
         foot = tk.Frame(wrap, bg=PALETTE["bg"])
         foot.pack(fill="x")
 
-        state_box: dict[str, Optional[UpdateCheckResult]] = {"res": preset_result}
+        state_box: dict[str, Optional[UpdateCheckResult]] = {"res": None}
 
         def _set_notes(text: str) -> None:
             notes_box.configure(state="normal")
@@ -1477,7 +1477,7 @@ class CodexClientApp:
         def _render(res: UpdateCheckResult) -> None:
             state_box["res"] = res
             if res.error:
-                lbl_status.configure(text=res.error, fg=PALETTE["warn"])
+                lbl_status.configure(text=redact_secrets(res.error), fg=PALETTE["warn"])
                 _set_notes(f"仓库地址：https://github.com/{res.repo or self.var_github_repo.get().strip()}\n\n你可以点击左下角打开 GitHub 发布页，或在「设置」中修改仓库地址。")
                 btn_dl.set_state(enabled=False)
             elif res.has_update:
@@ -1492,26 +1492,27 @@ class CodexClientApp:
                 _set_notes(res.release_notes or "无需更新。")
                 btn_dl.set_state(enabled=False)
 
-        if preset_result is not None:
-            _render(preset_result)
-        else:
-            repo = self.var_github_repo.get().strip() or DEFAULT_GITHUB_REPO
-            results = queue.Queue()
+        repo = self.var_github_repo.get().strip() or DEFAULT_GITHUB_REPO
+        results = queue.Queue()
 
-            def _chk() -> None:
-                results.put(check_github_update(repo=repo, current_version=APP_VERSION, is_frozen=IS_FROZEN))
+        def _chk() -> None:
+            try:
+                result = check_github_update(repo=repo, current_version=APP_VERSION, is_frozen=IS_FROZEN)
+            except Exception:
+                result = UpdateCheckResult(repo, APP_VERSION, error="无法读取 GitHub 发布信息，请稍后重试。")
+            results.put(result)
 
-            def _poll_check():
-                if results.empty():
-                    dlg.after(150, _poll_check)
-                else:
-                    _render(results.get_nowait())
+        def _poll_check():
+            if results.empty():
+                dlg.after(150, _poll_check)
+            else:
+                _render(results.get_nowait())
 
-            threading.Thread(target=_chk, daemon=True).start()
-            dlg.after(150, _poll_check)
+        threading.Thread(target=_chk, daemon=True).start()
+        dlg.after(150, _poll_check)
 
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
-        self._present_dialog(dlg, modal=True)
+        self._present_dialog(dlg, modal=not startup)
 
     # ------------------------------------------------------------------
     # 队列与模式手势逻辑（双击编辑、拖拽排序、右键菜单、滚轮次数球）
@@ -3086,18 +3087,6 @@ class CodexClientApp:
                     self._update_accounts_table(self._last_accounts)
                 elif kind == "refresh_accounts_trigger":
                     self._refresh_accounts_async(refresh_online=bool(payload))
-                elif kind == "update_checked":
-                    res, silent = payload
-                    self._latest_update_result = res
-                    if res.has_update:
-                        self._append_log(
-                            "SUCCESS",
-                            f"[{datetime.now().strftime('%H:%M:%S')}] 发现 GitHub 新版本 {res.latest_version}（当前 v{res.current_version}），点击「更多 → 更新」即可一键更新！",
-                        )
-                        if not silent:
-                            self._open_update_dialog(preset_result=res)
-                    elif not silent:
-                        self._open_update_dialog(preset_result=res)
                 elif kind == "inspect_done":
                     report: InspectReport = payload
                     self.is_busy_op = False

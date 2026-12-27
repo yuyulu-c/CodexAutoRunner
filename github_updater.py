@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 DEFAULT_GITHUB_REPO = "yuyulu-c/CodexAutoRunner"
 PRESERVE_USER_FILES = {"config.json", "accounts_store.json", "run.log", "codex_inspect_debug.png"}
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -191,7 +191,7 @@ def check_github_update(
                 repo=norm_repo,
                 current_version=current_version,
                 html_url=f"https://github.com/{norm_repo}/releases",
-                error="该仓库暂未发布任何 Release 版本（HTTP 404）。",
+                error="找不到公开正式版，请检查仓库地址、可见性及 Release（HTTP 404）。",
             )
         if exc.code == 403:
             return UpdateCheckResult(

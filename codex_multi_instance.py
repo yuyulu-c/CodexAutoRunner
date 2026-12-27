@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ import re
 import shutil
 import subprocess
 import time
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -34,6 +36,45 @@ from relayshift_bridge import get_codex_work_status
 INSTANCES_ROOT = Path.home() / ".codex_auto_runner" / "instances"
 RUNTIME_REGISTRY_PATH = INSTANCES_ROOT / "runtime_instances.json"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class InstanceWindowError(RuntimeError):
+    """The intended desktop window is not safely available; this is not a network error."""
+
+
+def desktop_windows(pids: set[int], *, hidden: bool = False) -> dict[int, int]:
+    """Top-level Electron document windows only. Exclude tray helpers, Dot and owned dialogs."""
+    if not pids:
+        return {}
+    windows = {}
+    user32 = ctypes.windll.user32
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value not in pids or bool(user32.IsWindowVisible(hwnd)) == hidden or user32.GetWindow(hwnd, 4):
+            return True
+        cls = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls, len(cls))
+        rect = wintypes.RECT()
+        if not cls.value.startswith("Chrome_WidgetWin") or not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return True
+        if not user32.IsIconic(hwnd) and (rect.right-rect.left < 400 or rect.bottom-rect.top < 300):
+            return True
+        title = ctypes.create_unicode_buffer(512)
+        user32.GetWindowTextW(hwnd, title, len(title))
+        name = title.value.strip().casefold()
+        if not name or re.match(r"^dot(?:$|\s*[-|:·])", name) or name.endswith((" - dot", " | dot")):
+            return True
+        if hidden and name not in ("codex", "chatgpt"):
+            return True
+        windows[int(hwnd)] = pid.value
+        return True
+
+    if not user32.EnumWindows(visit, 0):
+        raise InstanceWindowError("无法读取桌面窗口列表，取消本次启动")
+    return windows
 
 PROJECT_SEED_KEYS = (
     "local-projects",
@@ -226,10 +267,11 @@ class CodexMultiInstanceManager:
             except Exception:
                 pass
 
-    def _pid_profiles(self, *, guard_default: bool = False) -> dict[int, str]:
+    def _pid_profiles(self, *, guard_default: bool = False, for_window: bool = False) -> dict[int, str]:
         """Attribute only exact --user-data-dir values and their unmarked descendants."""
         default = _norm_path(_default_electron_user_data())
         nodes = {}
+        child_processes = set()
         unclear = False
         for proc in psutil.process_iter(["pid", "name"]):
             try:
@@ -253,8 +295,12 @@ class CodexMultiInstanceManager:
                         profile = _norm_path(value.strip('"')) if value else ""
                         break
                 is_child = any(a.startswith("--type=") for a in args)
+                if is_child:
+                    child_processes.add(int(info["pid"]))
                 # The packaged CLI and the Electron window can share a product name.
                 exe = (info.get("exe") or "").casefold()
+                if name == "chatgpt.exe" and "windowsapps\\" in exe and "openai.codex_" not in exe:
+                    continue
                 gui = name == "chatgpt.exe" or (name == "codex.exe" and (
                     (not exe and len(args) == 1) or Path(exe).parent.name == "app"))
                 nodes[int(info["pid"])] = (int(info.get("ppid") or 0), profile,
@@ -269,6 +315,8 @@ class CodexMultiInstanceManager:
             while cur not in visited:
                 visited.add(cur)
                 parent, marker, born, main = nodes[cur]
+                if cur in child_processes and (parent not in nodes or (born and nodes[parent][2] > born)):
+                    break
                 if marker is not None:
                     if marker:
                         profiles[pid] = marker
@@ -284,19 +332,52 @@ class CodexMultiInstanceManager:
                      if profile == default and nodes[pid][3] and
                      (profiles.get(nodes[pid][0]) != default or nodes[nodes[pid][0]][2] > nodes[pid][2])]
             if len(roots) > 1:
-                raise RuntimeError("发现多个默认 Codex 主进程，无法确定窗口归属。请在任务结束后手动关闭重复窗口。")
+                # Only reuse a unique visible window. A switch/close must never select by visibility.
+                windows = desktop_windows(set(roots)) if for_window and not unclear else {}
+                if len(windows) != 1:
+                    raise InstanceWindowError("发现多个默认 Codex 主进程，无法唯一绑定。请保留一个可见的目标窗口。")
+                owner = next(iter(windows.values()))
+                profiles = {pid: profile for pid, profile in profiles.items() if profile != default or pid == owner}
             if unclear:
-                raise RuntimeError("无法核实已有 Codex 进程归属，禁止重复启动或切号")
+                raise InstanceWindowError("无法核实已有 Codex 进程归属，禁止重复启动或切号")
         return profiles
 
-    def find_running_instance_pids(self, handle: CodexInstanceHandle) -> set[int]:
+    def find_running_instance_pids(self, handle: CodexInstanceHandle, *, for_window: bool = False) -> set[int]:
         target = _norm_path(handle.electron_user_data)
-        profiles = self._pid_profiles(guard_default=handle.is_default)
+        profiles = self._pid_profiles(guard_default=handle.is_default, for_window=for_window)
         return {pid for pid, profile in profiles.items() if profile == target}
 
     def get_all_isolated_pids(self) -> set[int]:
         default = _norm_path(_default_electron_user_data())
         return {pid for pid, profile in self._pid_profiles().items() if profile != default}
+
+    def background_store_root(self, allowed: set[int]) -> Optional[int]:
+        """Only the Store App with its standard profile can be reactivated via !App.
+
+        Cockpit's chatgpt-desktop profile has the same main executable but another
+        single-instance lock. Activating !App there would open a second GUI.
+        """
+        for proc in psutil.process_iter(["pid", "name", "ppid"]):
+            info = proc.info
+            if info.get("ppid") not in allowed or (info.get("name") or "").lower() != "chatgpt.exe":
+                continue
+            try:
+                args = proc.cmdline()
+                if "--type=crashpad-handler" not in args:
+                    continue
+                profile = next((a.partition("=")[2].strip('"') for a in args if a.startswith("--user-data-dir=")), "")
+                base = Path(_norm_path(_default_electron_user_data()))
+                folder = Path(_norm_path(profile))
+                if folder != base and not (folder.parent.parent == base and folder.name == "codex"):
+                    continue
+                root = psutil.Process(info["ppid"])
+                exe = root.exe().casefold()
+                if ("windowsapps\\openai.codex_" in exe and exe.endswith("\\app\\chatgpt.exe")
+                        and root.create_time() <= proc.create_time() and time.time() - root.create_time() >= 12):
+                    return root.pid
+            except (psutil.Error, OSError):
+                continue
+        return None
 
     def running_profiles(self) -> set[str]:
         root = _norm_path(self.instances_root)

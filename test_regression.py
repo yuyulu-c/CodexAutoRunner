@@ -285,6 +285,7 @@ class InstanceTests(Sandbox):
         procs = [Mock(info=dict(pid=pid,ppid=parent,name="ChatGPT.exe",cmdline=["app"]))
                  for pid,parent in [(1,101),(2,202)]]
         with patch.object(mi.psutil,"process_iter",return_value=procs),patch.object(mi.psutil,"Process") as proc, \
+                patch.object(mi,"desktop_windows",return_value={101:1,201:2}), \
                 patch.object(mi,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)), \
                 patch.object(core.CodexAutomationRunner,"_launch_codex_app") as launch:
             with self.assertRaisesRegex(RuntimeError,"多个默认"):
@@ -292,6 +293,88 @@ class InstanceTests(Sandbox):
             with self.assertRaisesRegex(RuntimeError,"多个默认"):
                 core.CodexAutomationRunner()._ensure_codex_open("","","",multi_mgr=self.multi)
             proc.assert_not_called()
+            launch.assert_not_called()
+
+    def test_multiple_roots_one_visible_only_reuse_never_close(self):
+        procs = [Mock(info=dict(pid=pid,ppid=100,name="ChatGPT.exe",cmdline=["app"])) for pid in (1,2)]
+        handle = self.multi.get_default_instance()
+        with patch.object(mi.psutil,"process_iter",return_value=procs), \
+                patch.object(mi,"desktop_windows",return_value={120:2}) as windows:
+            self.assertEqual(self.multi.find_running_instance_pids(handle,for_window=True),{2})
+            with self.assertRaises(mi.InstanceWindowError):
+                self.multi.find_running_instance_pids(handle)
+            windows.return_value = {}
+            with self.assertRaises(mi.InstanceWindowError):
+                self.multi.find_running_instance_pids(handle,for_window=True)
+
+    def test_detached_renderer_is_not_a_running_window(self):
+        orphan = Mock(info=dict(pid=25,ppid=100,name="ChatGPT.exe",
+                                cmdline=["app","--type=renderer","--user-data-dir="+str(self.handle.electron_user_data)]))
+        with patch.object(mi.psutil,"process_iter",return_value=[orphan]):
+            self.assertFalse(self.multi.find_running_instance_pids(self.handle))
+
+    def test_missing_input_never_restarts_user_window(self):
+        for count in range(1,7):
+            for busy in (True,False):
+                restart,delay=core.compute_locate_retry_plan(count,busy)
+                self.assertFalse(restart)
+                self.assertLessEqual(delay,60)
+
+    def test_launch_discovery_uses_only_store_app(self):
+        output = "OpenAI.Codex_abc!Skydive\nOther!App\nOpenAI.Codex_abc!App\n"
+        with patch.object(core.subprocess,"run",return_value=Mock(returncode=0,stdout=output)):
+            self.assertEqual(core.discover_codex_launch_targets(),[("appid","OpenAI.Codex_abc!App")])
+
+    def test_launch_discovery_shortcut_no_glob_error(self):
+        folder = self.root / "Microsoft/Windows/Start Menu/Programs/nested"
+        folder.mkdir(parents=True)
+        for name in ("Codex.lnk","CodexAutoRunner.lnk","ChatGPT.lnk"):
+            (folder/name).touch()
+        with patch.dict(os.environ,{"APPDATA":str(self.root),"ProgramData":"","LOCALAPPDATA":"","ProgramFiles":""}), \
+                patch.object(core.subprocess,"run",side_effect=OSError):
+            self.assertEqual(core.discover_codex_launch_targets(),[("shortcut",str(folder/"Codex.lnk"))])
+
+    def test_restore_existing_hidden_no_second_launch(self):
+        runner = core.CodexAutomationRunner(log_cb=lambda *a: None)
+        with patch.object(core,"desktop_windows",side_effect=[{},{100:10},{100:10}]), \
+                patch.object(self.multi,"find_running_instance_pids",return_value={10}), \
+                patch.object(core.ctypes.windll.user32,"ShowWindowAsync") as show, \
+                patch.object(runner,"_start_default_target") as launch:
+            self.assertTrue(runner._recover_background_window(self.multi,self.multi.get_default_instance(),{10}))
+            show.assert_called_once_with(100,core.SW_RESTORE)
+            launch.assert_not_called()
+
+    def test_background_reactivation_only_same_idle_store_once(self):
+        runner = core.CodexAutomationRunner()
+        handle = self.multi.get_default_instance()
+        target = ("appid","OpenAI.Codex_abc!App")
+        with patch.object(core,"desktop_windows",return_value={}) as windows, \
+                patch.object(self.multi,"background_store_root",return_value=None) as store, \
+                patch.object(self.multi,"find_running_instance_pids",return_value={10}), \
+                patch.object(core,"get_codex_work_status",return_value=bridge.CodexWorkStatus(True)) as status, \
+                patch.object(core,"discover_codex_launch_targets",return_value=[target]), \
+                patch.object(runner,"_start_default_target",return_value=True) as launch:
+            self.assertFalse(runner._recover_background_window(self.multi,handle,{10}))
+            store.return_value=10
+            self.assertFalse(runner._recover_background_window(self.multi,handle,{10}))
+            status.return_value=bridge.CodexWorkStatus(False)
+            windows.side_effect=[{},{},{11:10}]
+            self.assertFalse(runner._recover_background_window(self.multi,handle,{10}))
+            windows.side_effect=None
+            self.assertTrue(runner._recover_background_window(self.multi,handle,{10}))
+            self.assertFalse(runner._recover_background_window(self.multi,handle,{10}))
+            launch.assert_called_once_with([target])
+
+    def test_window_ready_with_sidebar_before_input(self):
+        runner = core.CodexAutomationRunner()
+        win = Mock()
+        state = Mock(input_control=None,visual=None,ocr_input_point=None,conversation_locked=False)
+        with patch.object(self.multi,"find_running_instance_pids",return_value={10}), \
+                patch.object(core,"find_codex_window",return_value=(win,"","")),patch.object(core,"focus_window",return_value=True), \
+                patch.object(core,"scan_codex_ui",return_value=state),patch.object(runner,"_sleep"), \
+                patch.object(runner,"_restore_project_navigation",return_value=False), \
+                patch.object(runner,"_sidebar_ready",return_value=True),patch.object(runner,"_launch_codex_app") as launch:
+            self.assertIs(runner._ensure_codex_open("","","",multi_mgr=self.multi)[0],win)
             launch.assert_not_called()
 
     def test_binding_changes_before_isolated_launch(self):
@@ -751,7 +834,8 @@ class SchedulingTests(Sandbox):
             return Mock(Name=title,ProcessId=pid,NativeWindowHandle=0,ControlTypeName="WindowControl")
         main = window("Codex",1)
         root.GetChildren.return_value = [window("Dot",1),window("Codex",2),main]
-        with patch.object(core.auto,"GetRootControl",return_value=root),patch.object(core,"get_process_info",return_value=("ChatGPT.exe","openai.codex")), \
+        with patch.object(core.auto,"GetRootControl",return_value=root),patch.object(core,"desktop_windows",return_value={}), \
+                patch.object(core,"get_process_info",return_value=("ChatGPT.exe","openai.codex")), \
                 patch.object(core,"get_rect_tuple",return_value=(0,0,800,600)):
             self.assertIs(core.find_codex_window(allowed_pids={1})[0],main)
             with self.assertRaises(RuntimeError):
@@ -868,6 +952,24 @@ class SchedulingTests(Sandbox):
             self.assertFalse(ui.mock_calls)
             self.assertEqual(len(self.runner.get_prompt_queue()),1)
 
+    def test_window_conflict_uses_short_wait_not_network_backoff(self):
+        cfg = core.RunConfig(prompt_queue=[core.QueueItem(text="test",project="A")],use_relayshift=False,
+                             multi_account_parallel=False)
+        with patch.object(core.Path,"home",return_value=self.root),patch.object(core,"NativeAccountManager") as am_cls, \
+                patch.object(core,"CodexMultiInstanceManager"),patch.object(core.auto,"UIAutomationInitializerInThread"), \
+                patch.object(core,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)), \
+                patch.object(self.runner,"_ensure_codex_open",side_effect=mi.InstanceWindowError("multiple")), \
+                patch.object(self.runner,"_wait_for_unlock",return_value=True), \
+                patch.object(self.runner,"_send_instruction_once") as send,patch.object(core,"KeepAwake"), \
+                patch.object(self.runner,"_wait_until",side_effect=core.TaskStoppedError) as wait:
+            am_cls.return_value.map_legacy_ids.return_value = []
+            with self.assertRaises(core.TaskStoppedError):
+                self.runner.run(cfg)
+            self.assertEqual(wait.call_args.kwargs["phase"],"等待窗口就绪")
+            self.assertLessEqual(wait.call_args.args[0].timestamp()-time.time(),16)
+            self.assertEqual(len(self.runner.get_prompt_queue()),1)
+            send.assert_not_called()
+
     def test_select_title_not_found_duplicate_or_wrong_header(self):
         proj = bridge.SidebarProject("A", (0,0,1,1), (0,0), [bridge.SidebarThread("Title",(0,0,1,1),(0,0))])
         local = bridge.LocalCodexProject("1","A",0,threads=[bridge.LocalCodexThread("t","Title")])
@@ -899,6 +1001,26 @@ class SchedulingTests(Sandbox):
 
 
 class UpdateTests(Sandbox):
+    def test_startup_update_visible_and_respects_setting(self):
+        app = client.CodexClientApp.__new__(client.CodexClientApp)
+        app.var_auto_check_update = Mock()
+        app._open_update_dialog = Mock()
+        app.var_auto_check_update.get.return_value = False
+        app._show_startup_update()
+        app._open_update_dialog.assert_not_called()
+        app.var_auto_check_update.get.return_value = True
+        app._show_startup_update()
+        app._open_update_dialog.assert_called_once_with(startup=True)
+
+    def test_update_dialog_is_singleton(self):
+        app = client.CodexClientApp.__new__(client.CodexClientApp)
+        app._update_dialog = Mock()
+        app._updating = False
+        app._create_dialog = Mock()
+        app._open_update_dialog(startup=True)
+        app._update_dialog.lift.assert_called_once()
+        app._create_dialog.assert_not_called()
+
     def test_reject_domains_and_redirects(self):
         for url in ("http://github.com/x","https://github.com.attacker.invalid/file","https://github.com@evil.invalid/",
                     "https://github.com:8443/test","https://user@github.com/file","https://evil.invalid/"):

@@ -21,7 +21,6 @@ from __future__ import annotations
 import ctypes
 import os
 import re
-import os
 import subprocess
 import threading
 import time
@@ -50,7 +49,7 @@ from PIL import Image, ImageDraw, ImageGrab
 from filelock import FileLock
 
 from codex_account_manager import NativeAccountManager, redact_secrets
-from codex_multi_instance import CodexInstanceHandle, CodexMultiInstanceManager
+from codex_multi_instance import CodexInstanceHandle, CodexMultiInstanceManager, InstanceWindowError, desktop_windows
 from github_updater import DEFAULT_GITHUB_REPO
 from relayshift_bridge import (
     DEFAULT_RELAYSHIFT_DIR,
@@ -600,16 +599,36 @@ def find_codex_window(
     allowed_pids: Optional[set[int]] = None,
     excluded_pids: Optional[set[int]] = None,
 ) -> tuple[auto.Control, str, str]:
-    root = auto.GetRootControl()
     candidates: list[tuple[int, auto.Control, str, str]] = []
     kw = (keyword or "").strip()
 
-    for child in root.GetChildren():
+    children = []
+    native = {}
+    if allowed_pids:
+        native = desktop_windows(allowed_pids)
+        if len(native) > 1:
+            raise InstanceWindowError("同一实例存在多个可见 Codex 窗口，无法唯一确认目标")
+        if native:
+            hwnd = next(iter(native))
+            try:
+                direct = auto.ControlFromHandle(hwnd)
+                if direct and direct.ProcessId == native[hwnd]:
+                    children = [direct]
+            except Exception:
+                pass
+    if not children:
+        children = auto.GetRootControl().GetChildren()
+    for child in children:
         try:
-            if child.ControlTypeName != "WindowControl":
+            if child.ControlTypeName != "WindowControl" and not (
+                    allowed_pids and child.ControlTypeName == "PaneControl" and child.NativeWindowHandle in native):
                 continue
             pid = int(getattr(child, "ProcessId", 0) or 0)
+            if native and child.NativeWindowHandle not in native:
+                continue
             if allowed_pids is not None and pid not in allowed_pids:
+                continue
+            if child.NativeWindowHandle and not ctypes.windll.user32.IsWindowVisible(child.NativeWindowHandle):
                 continue
             if excluded_pids is not None and pid in excluded_pids:
                 continue
@@ -687,7 +706,7 @@ def discover_codex_launch_targets(
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                "Get-StartApps | Where-Object { $_.AppID -match 'Codex|OpenAI' -or $_.Name -match 'Codex|ChatGPT' } | Select-Object -ExpandProperty AppID",
+                "Get-StartApps | Where-Object { $_.AppID -like 'OpenAI.Codex_*!App' } | Select-Object -ExpandProperty AppID",
             ],
             capture_output=True,
             text=True,
@@ -695,19 +714,10 @@ def discover_codex_launch_targets(
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if ps.returncode == 0:
-            app_ids = [
-                line.strip()
-                for line in ps.stdout.splitlines()
-                if line.strip() and not line.strip().lower().endswith("!skydive")
-            ]
-            app_ids.sort(
-                key=lambda aid: (
-                    0 if aid.lower().endswith("!app") and "openai.codex" in aid.lower() else (1 if "openai.codex" in aid.lower() else 2),
-                    aid,
-                )
-            )
-            for app_id in app_ids:
-                add("appid", app_id)
+            for line in ps.stdout.splitlines():
+                if re.fullmatch(r"OpenAI\.Codex_[a-z0-9]+!App", line.strip(), re.I):
+                    add("appid", line.strip())
+                    return targets
     except Exception:
         pass
 
@@ -721,25 +731,23 @@ def discover_codex_launch_targets(
 
     for p in (
         os.path.join(local_app, "Microsoft", "WindowsApps", "chatgpt-desktop.exe"),
-        os.path.join(local_app, "Microsoft", "WindowsApps", "Codex.exe"),
-        os.path.join(local_app, "Microsoft", "WindowsApps", "ChatGPT.exe"),
         os.path.join(local_app, "Programs", "Codex", "Codex.exe"),
         os.path.join(local_app, "Programs", "OpenAI Codex", "Codex.exe"),
         os.path.join(local_app, "Codex", "Codex.exe"),
         os.path.join(prog_files, "Codex", "Codex.exe"),
         os.path.join(prog_files, "OpenAI Codex", "Codex.exe"),
     ):
-        if p and os.path.isfile(p):
+        if os.path.isabs(p) and os.path.isfile(p):
             add("exe", p)
 
     for base in (
         os.path.join(app_data, "Microsoft", "Windows", "Start Menu", "Programs"),
         os.path.join(prog_data, "Microsoft", "Windows", "Start Menu", "Programs"),
     ):
-        if base and os.path.isdir(base):
-            for pat in ("*Codex*.lnk", "*ChatGPT*.lnk"):
-                for lnk in glob.glob(os.path.join(base, "**", pat), recursive=True):
-                    add("shortcut", lnk)
+        if os.path.isabs(base) and os.path.isdir(base):
+            for lnk in Path(base).rglob("*.lnk"):
+                if lnk.stem.casefold() in ("codex", "openai codex"):
+                    add("shortcut", str(lnk))
 
     return targets
 
@@ -1306,20 +1314,8 @@ def build_composer_retry_points(
 
 
 def compute_locate_retry_plan(locate_fail_streak: int, is_any_working: bool) -> tuple[bool, int]:
-    """
-    计算 `locate_failed`（输入框焦点定位失败）的恢复策略：返回 (should_restart_codex, wait_sec)。
-      - 第 1 次：短等 25 秒直接重试（绝不走 5m->10m->15m 的网络长退避）；
-      - 第 2 / 4 次：若当前无任何项目在工作中，自动重启一次 Codex 刷新界面后 6 秒重试；若其他项目在工作则禁止重启、45 秒后重试；
-      - 第 3 次及以上：温和退避（60s -> 120s -> 180s -> 上限 300s）。
-    """
-    streak = max(1, int(locate_fail_streak))
-    if streak in (2, 4):
-        if not is_any_working:
-            return True, 6
-        return False, 45
-    if streak == 1:
-        return False, 25
-    return False, min(300, 60 * (streak - 1))
+    """An unavailable composer is not authorization to restart a user's desktop."""
+    return False, 45 if is_any_working else min(60, 15 * max(1, locate_fail_streak))
 
 
 def filter_candidate_accounts_for_item(
@@ -1701,6 +1697,7 @@ class CodexAutomationRunner:
         self._title_candidates: list[str] = []
         self._dispatch_guard: Callable[[], bool] = lambda: False
         self._last_default_launch = float("-inf")
+        self._reactivated_root = None
 
     def set_hidden_accounts(self, ids: set[str]) -> None:
         with self._queue_lock:
@@ -1981,9 +1978,9 @@ class CodexAutomationRunner:
             return False
         # Discovery can take seconds. Recheck after it, under the same lock as manual launches.
         with FileLock(mgr.instances_root / ".launch.lock", timeout=60):
+            check = get_codex_work_status(codex_dir=mgr.default_codex_home, scope="any")
             if self._is_stopped() or mgr.find_running_instance_pids(mgr.get_default_instance()):
                 return False
-            check = get_codex_work_status(codex_dir=mgr.default_codex_home, scope="any")
             if check.is_working:
                 raise RuntimeError(f"默认实例：{check.describe()}，未找到唯一窗口，不重复启动。")
             launched = self._start_default_target(targets)
@@ -2048,6 +2045,49 @@ class CodexAutomationRunner:
             pass
         return False
 
+    def _recover_background_window(self, mgr, handle, allowed: set[int]) -> bool:
+        if desktop_windows(allowed):
+            return False
+        hidden = desktop_windows(allowed, hidden=True)
+        if len(hidden) == 1:
+            hwnd, owner = next(iter(hidden.items()))
+            if owner in mgr.find_running_instance_pids(handle) and desktop_windows(allowed, hidden=True) == hidden:
+                ctypes.windll.user32.ShowWindowAsync(hwnd, SW_RESTORE)
+                self.log("正在恢复该实例已有的隐藏窗口。", "INFO")
+                return True
+        if hidden or not handle.is_default or time.monotonic() - self._last_default_launch < 60:
+            return False
+        # Only request activation of the identical registered App profile, never a different alias.
+        root = mgr.background_store_root(allowed)
+        if not root or root == self._reactivated_root:
+            return False
+        targets = [t for t in discover_codex_launch_targets() if t[0] == "appid"]
+        if not targets:
+            return False
+        with FileLock(mgr.instances_root / ".launch.lock", timeout=60):
+            current = mgr.find_running_instance_pids(handle)
+            if (self._is_stopped() or root not in current or mgr.background_store_root(current) != root
+                    or get_codex_work_status(codex_dir=handle.codex_home, scope="any").is_working
+                    or desktop_windows(current) or desktop_windows(current, hidden=True)):
+                return False
+            self._reactivated_root = root
+            if self._start_default_target(targets[:1]):
+                self._last_default_launch = time.monotonic()
+                return True
+        return False
+
+    def _sidebar_ready(self, win, home) -> bool:
+        wr = get_rect_tuple(win)
+        _, shot = locate_composer_visually(wr)
+        if shot is None or not self._foreground(win):
+            return False
+        names = [p.name for p in load_codex_local_projects(home)]
+        if not names:
+            return False
+        _, projects = parse_codex_sidebar_and_header(shot, wr[0], wr[1], names, sidebar_only=True)
+        keys = {project_key(name) for name in names}
+        return any(project_key(p.name) in keys for p in projects) and self._foreground(win)
+
     def _ensure_codex_open(
         self,
         window_keyword: str,
@@ -2063,41 +2103,63 @@ class CodexAutomationRunner:
         if not handle.is_default:
             if account_mgr is None:
                 raise RuntimeError("隔离窗口缺少账号绑定")
-            mgr.launch_instance(handle, account_mgr=account_mgr, explicit_exe=explicit_exe,
-                                cached_exe=cached_exe, wait_timeout=min(25, wait_timeout),
-                                log_cb=lambda level, msg: self.log(msg, level))
+            try:
+                mgr.launch_instance(handle, account_mgr=account_mgr, explicit_exe=explicit_exe,
+                                    cached_exe=cached_exe, wait_timeout=min(25, wait_timeout),
+                                    log_cb=lambda level, msg: self.log(msg, level))
+            except (OSError, RuntimeError) as exc:
+                raise InstanceWindowError(f"隔离实例未就绪：{exc}") from exc
         # Once a PID exists, a transient focus/UIA failure is NOT a cold start.
         launch_allowed = handle.is_default and time.monotonic() - self._last_default_launch >= 60
         empty_scans = 0
+        absent_window = 0
+        render_scans = 0
+        reason = "未发现目标进程"
         deadline = time.monotonic() + wait_timeout
         restored = False
         while time.monotonic() < deadline:
             if self._is_stopped():
                 raise TaskStoppedError()
-            allowed = mgr.find_running_instance_pids(handle)
+            allowed = mgr.find_running_instance_pids(handle, for_window=True)
             if allowed:
                 launch_allowed = False
+                empty_scans = 0
             else:
                 empty_scans += 1
+                absent_window = 0
+                reason = "未发现目标进程"
             try:
                 if allowed:
+                    reason = "进程已存在，但没有可绑定的主窗口"
+                    absent_window += 1
                     win, proc, exe = find_codex_window(keyword=window_keyword, allowed_pids=allowed)
+                    absent_window = 0
+                    reason = "已找到窗口，但未能切换到前台"
                     if focus_window(win):
+                        reason = "窗口已在前台，输入区和项目侧栏尚未就绪"
                         state = scan_codex_ui(win, retry_for_electron=False, with_visual=True)
                         if (state.conversation_locked is True or state.input_control is not None
                                 or state.visual or state.ocr_input_point):
                             return win, proc, exe or cached_exe
+                        render_scans += 1
+                        if render_scans >= 2 and self._sidebar_ready(win, handle.codex_home):
+                            return win, proc, exe or cached_exe
                         if not restored:
                             restored = self._restore_project_navigation(win)
-            except TaskStoppedError:
+            except (TaskStoppedError, InstanceWindowError):
                 raise
-            except Exception:
-                pass  # Electron may recreate its HWND during cold start.
+            except Exception as exc:
+                reason += f"（{type(exc).__name__}）"
+            if absent_window in (3, 9) and not window_keyword and not self._is_stopped():
+                self._recover_background_window(mgr, handle, allowed)
             if launch_allowed and empty_scans >= 2:
                 launch_allowed = False
-                self._launch_codex_app(explicit_exe, cached_exe, mgr)
+                try:
+                    self._launch_codex_app(explicit_exe, cached_exe, mgr)
+                except (RuntimeError, OSError) as exc:
+                    raise InstanceWindowError(str(exc)) from exc
             self._sleep(1.5)
-        raise RuntimeError("指定 Codex 窗口未就绪，不重复启动。请检查窗口是否被遮挡或会话是否在另一应用中打开。")
+        raise InstanceWindowError(f"指定 Codex 窗口未就绪：{reason}。未强制关闭或重复启动")
 
     def _sidebar_controls(self, win, wr, width, names, titles):
         """Fallback for OCR misses. Use only visible named controls inside this window's sidebar."""
@@ -3402,7 +3464,7 @@ class CodexAutomationRunner:
                                 return False
                             if backend == "cockpit" and relay.get_codex_status().get("boundAccountId") != best_usable.account_id:
                                 return False
-                        pids = multi_mgr.find_running_instance_pids(target_handle)
+                        pids = multi_mgr.find_running_instance_pids(target_handle, for_window=True)
                         return (int(win.ProcessId) in pids and self._foreground(win)
                                 and not self._is_stopped() and self._snapshot_queue_items() == q_items)
 
@@ -3440,6 +3502,10 @@ class CodexAutomationRunner:
                         )
                 except TaskStoppedError:
                     raise
+                except InstanceWindowError as exc:
+                    if self._submission_pending:
+                        raise RuntimeError("提交阶段窗口归属变化，请核对会话，队列已保留") from exc
+                    outcome = SendOutcome("window_wait", str(exc))
                 except Exception as exc:
                     self.log(f"[{stage_name}] 执行异常: {exc}", "ERROR")
                     outcome = (SendOutcome("uncertain", "提交阶段出现异常，请核对会话，队列已保留")
@@ -3448,12 +3514,14 @@ class CodexAutomationRunner:
                 # ------------------------------------------------------------
                 # 第 4 步：精准出队或短/指数退避
                 # ------------------------------------------------------------
-                if outcome.status == "target_mismatch":
-                    self.log(f"[{stage_name}] {outcome.detail}，禁止发送，保留队列，25 秒后重新定位。", "ERROR")
-                    retry_until[proj_key] = time.monotonic() + 25
+                if outcome.status in ("target_mismatch", "window_wait"):
+                    delay = 15 if outcome.status == "window_wait" else 25
+                    self.log(f"[{stage_name}] {outcome.detail}，禁止发送，保留队列，{delay} 秒后重新定位。", "WARN")
+                    retry_until[proj_key] = time.monotonic() + delay
                     if not cfg.multi_account_parallel:
-                        self._wait_until(datetime.now() + timedelta(seconds=25), keeper,
-                                         phase="目标未确认，禁止发送", break_on_queue_change=True)
+                        self._wait_until(datetime.now() + timedelta(seconds=delay), keeper,
+                                         phase="等待窗口就绪" if outcome.status == "window_wait" else "目标未确认，禁止发送",
+                                         break_on_queue_change=True)
                     continue
                 if outcome.status == "uncertain":
                     raise RuntimeError(outcome.detail)
@@ -3519,56 +3587,12 @@ class CodexAutomationRunner:
                     locate_fail_streak += 1
                     inst_home = target_handle.codex_home if target_handle is not None else None
                     work_check = get_codex_work_status(item_project, item_thread, codex_dir=inst_home, scope="any")
-                    should_restart, retry_sec = compute_locate_retry_plan(
-                        locate_fail_streak,
-                        is_any_working=work_check.is_working,
+                    _, retry_sec = compute_locate_retry_plan(locate_fail_streak, work_check.is_working)
+                    self.log(
+                        f"输入框定位失败（第 {locate_fail_streak} 次，{outcome.detail}），"
+                        f"保留任务和已有窗口，{retry_sec} 秒后重试。",
+                        "WARN",
                     )
-                    if should_restart:
-                        self.log(
-                            f"输入框定位连续第 {locate_fail_streak} 次失败（{outcome.detail}），该实例当前空闲，"
-                            f"自动重启对应 Codex 实例刷新界面后立即重试...",
-                            "WARN",
-                        )
-                        self.emit_status(phase="定位失败，自动重启 Codex 刷新界面...", next_target=None)
-                        try:
-                            if target_handle is not None and not target_handle.is_default:
-                                multi_mgr.close_instance(target_handle)
-                                self._sleep(1.5)
-                                multi_mgr.launch_instance(
-                                    target_handle,
-                                    account_mgr=account_mgr,
-                                    explicit_exe=cfg.codex_exe,
-                                    cached_exe=cached_exe,
-                                    log_cb=self.log,
-                                )
-                            else:
-                                self._restart_codex_desktop(cfg.codex_exe, cached_exe, multi_mgr=multi_mgr)
-                            self._sleep(float(retry_sec), break_on_refresh=True, break_on_queue_change=True)
-                        except Exception as exc:
-                            self.log(f"自动重启 Codex 失败: {exc}，30 秒后重试...", "WARN")
-                            self._wait_until(
-                                datetime.now() + timedelta(seconds=30),
-                                keeper,
-                                phase=f"输入框定位重试（第{locate_fail_streak}次）",
-                                detail=outcome.detail or "等待重新定位输入框",
-                                break_on_refresh=True,
-                                break_on_queue_change=True,
-                            )
-                        continue
-
-                    if locate_fail_streak in (2, 4) and work_check.is_working:
-                        self.log(
-                            f"输入框定位连续第 {locate_fail_streak} 次失败（{outcome.detail}），"
-                            f"当前实例：{work_check.describe()}，禁止重启 Codex；{retry_sec} 秒后重试...",
-                            "WARN",
-                        )
-                    else:
-                        next_hint = "（若下次仍失败且空闲将自动重启 Codex 刷新界面）" if locate_fail_streak == 1 else ""
-                        self.log(
-                            f"输入框定位失败（连续第 {locate_fail_streak} 次，{outcome.detail}，队首保留未出队）："
-                            f"{retry_sec} 秒后自动重试{next_hint}。",
-                            "WARN",
-                        )
                     self._wait_until(
                         datetime.now() + timedelta(seconds=retry_sec),
                         keeper,
