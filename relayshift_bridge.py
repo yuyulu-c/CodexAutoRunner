@@ -1384,12 +1384,29 @@ def _is_dropdown(ink: np.ndarray, bar: int) -> bool:
     """Recognize the detached, shallow chevron by shape, not the OCR character."""
     rows = np.flatnonzero(ink.any(axis=1))
     width = ink.shape[1]
-    if not (0.11 * bar <= width <= 0.30 * bar and 3 <= len(rows) <= 0.18 * bar
+    tiny = bar <= 32
+    if not (0.11 * bar <= width <= 0.30 * bar and (2 if tiny else 3) <= len(rows) <= 0.18 * bar
             and abs((rows[0] + rows[-1]) / 2 - ink.shape[0] / 2) <= 0.12 * bar):
         return False
     ys = ink.argmax(axis=0)
     return bool(ink.any(axis=0).all() and abs(int(ys[0]) - int(ys[-1])) <= 2
-                and ys[width // 2] >= max(ys[0], ys[-1]) + 2)
+                and ys[width // 2] >= max(ys[0], ys[-1]) + (1 if tiny else 2))
+
+
+def _menu_height(shot: Image.Image, divider: int, dpi: int = 0) -> int:
+    # A compact Codex window can have a 26 px menu even at 96 DPI.
+    strip = shot.crop((divider + 20, 0, shot.width, min(shot.height, 130)))
+    steps = np.abs(np.diff(np.asarray(strip.convert("L"), dtype=np.int16), axis=0))
+    edges = np.flatnonzero((steps >= 2).mean(axis=1) >= 0.65) + 1
+    expected = round(35 * dpi / 96) if dpi else 0
+    # Application zoom and display DPI can differ. Prefer a measured 1px
+    # menu separator over the DPI estimate, not an arbitrary edge in the chat.
+    if len(edges) >= 2:
+        for y, next_y in zip(edges, edges[1:]):
+            if 22 <= y <= 34 and next_y == y + 1:
+                return int(y)
+    return next((int(y) for y in edges if y >= 22 and
+                 (not expected or abs(y - expected) <= expected * 0.32)), expected)
 
 
 def header_box(shot: Image.Image, dpi: int = 0) -> Optional[tuple[int, int, int, int]]:
@@ -1398,17 +1415,11 @@ def header_box(shot: Image.Image, dpi: int = 0) -> Optional[tuple[int, int, int,
     if not divider:
         return None
     # Electron's menu height scales with DPI, not with the window's height.
-    gray = np.asarray(shot.crop((divider, 0, shot.width, min(shot.height, 300))).convert("L"),
-                      dtype=np.int16)
-    steps = np.abs(np.diff(gray[:130, 20:], axis=0))
-    edges = np.flatnonzero((steps >= 2).mean(axis=1) >= 0.65) + 1
-    expected = round(35 * dpi / 96) if dpi else 0
-    bars = [int(y) for y in edges if y >= 28 and (not expected or abs(y - expected) <= expected * 0.32)]
-    bar = bars[0] if bars else expected
-    if not 28 <= bar <= 130:
+    bar = _menu_height(shot, divider, dpi)
+    if not 22 <= bar <= 130:
         return None
     top, bottom = round(1.21 * bar), round(2.11 * bar)
-    band = gray[top:bottom, 2:]
+    band = np.asarray(shot.crop((divider + 2, top, shot.width, bottom)).convert("L"), dtype=np.int16)
     ink = np.abs(band - np.median(band, axis=1, keepdims=True)) > 60
     cols = np.flatnonzero(ink.any(axis=0))
     if not cols.size or not 0.10 * bar <= cols[0] + 2 <= 1.30 * bar:
@@ -1432,21 +1443,30 @@ def header_box(shot: Image.Image, dpi: int = 0) -> Optional[tuple[int, int, int,
     return x + int(cols[0]), top, x + int(end), bottom
 
 
-def read_header(window_shot: Image.Image, box=None) -> str:
-    box = box or header_box(window_shot)
-    if not box:
-        return ""
-    # Normalize dark and light headers to dark text on white, ~40 px per glyph.
-    gray = np.asarray(window_shot.crop(box).convert("L"), dtype=np.float32)
+def _text_tile(image: Image.Image, *, trim_sides=False) -> Optional[Image.Image]:
+    """Normalize dark and light rows to dark text on white, ~40 px per glyph."""
+    gray = np.asarray(image.convert("L"), dtype=np.float32)
     bg = np.median(gray)
     contrast = np.abs(gray - bg) * (255 / max(bg, 255 - bg))
     rows = np.flatnonzero((contrast > 50).any(axis=1))
     if len(rows) < 7:
-        return ""
+        return None
+    if trim_sides:
+        cols = np.flatnonzero((contrast > 50).any(axis=0))
+        contrast = contrast[:, cols[0]:cols[-1]+1]
     tile = Image.fromarray(np.clip(255 - contrast[rows[0]:rows[-1]+1], 0, 255).astype(np.uint8))
     scale = min(40 / tile.height, 2400 / tile.width)
-    tile = tile.resize((max(1, round(tile.width * scale)), max(1, round(tile.height * scale))),
+    return tile.resize((max(1, round(tile.width * scale)), max(1, round(tile.height * scale))),
                        Image.Resampling.LANCZOS)
+
+
+def read_header(window_shot: Image.Image, box=None) -> str:
+    box = box or header_box(window_shot)
+    if not box:
+        return ""
+    tile = _text_tile(window_shot.crop(box))
+    if tile is None:
+        return ""
     canvas = Image.new("RGB", (tile.width + 80, tile.height + 80), "white")
     canvas.paste(tile, (40, 40))
     lines = sorted((ln for ln in run_windows_ocr(canvas) if ln.clean_text), key=lambda ln: ln.x1)
@@ -1454,6 +1474,62 @@ def read_header(window_shot: Image.Image, box=None) -> str:
             or any(abs(ln.cy - lines[0].cy) > tile.height * 0.4 for ln in lines)):
         return ""
     return " ".join(ln.clean_text for ln in lines)
+
+
+def _compact_sidebar_lines(shot, width, bar, names, titles):
+    """Read the whole list for structure, then the text column without folder icons."""
+    height = shot.height
+    scale = min(3, max(1, 3600 // height))
+    panel = shot.crop((0, 0, width, height)).resize((width * scale, height * scale),
+                                                   Image.Resampling.LANCZOS)
+    lines = [OcrLine(round(l.x1/scale), round(l.y1/scale), round(l.x2/scale), round(l.y2/scale),
+                     l.raw_text, l.clean_text) for l in run_windows_ocr(panel) if l.x2 <= panel.width]
+    # Keep section labels in the full-width pass. Index tiles by the original
+    # row, not recognition order: Windows OCR can omit an entire short label.
+    sections = {"项目", "projects", "project", "置顶", "pinned"}
+    start = min((l.cy for l in lines if l.clean_text.casefold() in sections), default=4*bar)
+    rows = []
+    for idx, line in enumerate(lines):
+        if line.cy <= start or line.clean_text.casefold() in sections or line.x1 > 1.9 * bar:
+            continue
+        radius = round(0.38 * bar)
+        crop = shot.crop((bar, line.cy-radius, width-round(0.6*bar), line.cy+radius))
+        tile = _text_tile(crop, trim_sides=True)
+        if tile is not None:
+            rows.append((idx, tile))
+
+    known = {}
+    for name in names:
+        known.setdefault("".join(project_key(name).split()), set()).add(name)
+    title_keys = {project_key(t) for t in titles}
+    for off in range(0, len(rows), 20):
+        batch = rows[off:off+20]
+        canvas = Image.new("RGB", (max(tile.width for _, tile in batch)+80, 120*len(batch)), "white")
+        for j, (_, tile) in enumerate(batch):
+            canvas.paste(tile, (40, 120*j+40))
+        readings = {}
+        for ln in run_windows_ocr(canvas):
+            if ln.clean_text and abs(ln.cy % 120 - 60) <= 25:
+                readings.setdefault(ln.cy // 120, []).append(ln)
+        for j, (idx, tile) in enumerate(batch):
+            line = lines[idx]
+            pieces = sorted(readings.get(j, []), key=lambda l: l.x1)
+            text = ""
+            if pieces and pieces[0].x1 <= 55 and pieces[-1].x2 >= tile.width+25:
+                text = normalize_ocr_text(" ".join(l.clean_text for l in pieces))
+            # Resolve only whitespace introduced by OCR, never l -> 1 or a prefix.
+            original = normalize_ocr_text(line.raw_text, strip_icon_prefix=line.x1 < bar)
+            matches = set()
+            for candidate in (line.clean_text, original, text):
+                if candidate:
+                    matches.update(known.get("".join(project_key(candidate).split()), ()))
+            if len(matches) > 1:
+                line.raw_text = line.clean_text = ""  # Require a visible UIA control.
+            elif matches:
+                line.raw_text = line.clean_text = next(iter(matches))
+            elif text and project_key(line.clean_text) not in title_keys:
+                line.raw_text = line.clean_text = text
+    return lines
 
 
 def parse_codex_sidebar_and_header(
@@ -1465,6 +1541,7 @@ def parse_codex_sidebar_and_header(
     pinned_only: bool = False,
     diagnostics: Optional[dict] = None,
     accessible_lines: Optional[list[OcrLine]] = None,
+    known_thread_titles: Optional[list[str]] = None,
 ) -> tuple[str, list[SidebarProject]]:
     """
     对 Codex 窗口截图裁剪左侧边栏 + 顶部标题栏执行一次 OCR，返回：
@@ -1478,13 +1555,16 @@ def parse_codex_sidebar_and_header(
     header_title = "" if sidebar_only else read_header(window_shot)
 
     # 2) 左侧边栏 OCR
-    if accessible_lines is None:
+    bar = _menu_height(window_shot, divider) if divider else 0
+    if accessible_lines is not None:
+        sb_lines = accessible_lines
+    elif 22 <= bar <= 34 and sidebar_w > 3 * bar:
+        sb_lines = _compact_sidebar_lines(window_shot, sidebar_w, bar,
+                                          known_project_names or [], known_thread_titles or [])
+    else:
         # Leave OCR a small right margin, but never consume text from the chat pane.
         sidebar_crop = window_shot.crop((0, 0, sidebar_w + (20 if divider else 0), h))
         sb_lines = [ln for ln in run_windows_ocr(sidebar_crop) if ln.x2 <= sidebar_w]
-    else:
-        sb_lines = accessible_lines
-
     # 找到 "项目" / "Projects" 分区标题的 Y 坐标，以及底部账号区的 Y 上界
     projects_header_y: Optional[int] = None
     top_nav_max_y: Optional[int] = None
@@ -1503,8 +1583,10 @@ def parse_codex_sidebar_and_header(
             bottom_limit_y = min(bottom_limit_y, ln.y1 - int(h * 0.045))
 
     known_keys = {project_key(n) for n in known_project_names or []}
+    full_pinned = pinned_y is not None and projects_header_y is not None and pinned_y < projects_header_y
     if diagnostics is not None:
         diagnostics.update(lines=len(sb_lines), width=sidebar_w, divider=divider,
+                           pinned_visible=pinned_y is not None, full_pinned=full_pinned,
                            chatgpt=any(30 <= ln.cy <= 156 and ln.x1 < 125 and
                                        re.fullmatch(r"chatgpt[v∨⌄▾▼﹀]?", re.sub(r"\s+", "", ln.clean_text.casefold()))
                                        for ln in sb_lines),
@@ -1515,31 +1597,52 @@ def parse_codex_sidebar_and_header(
             return header_title, []
         entries = []
         for ln in sb_lines:
-            if not (pinned_y < ln.y1 < (projects_header_y or bottom_limit_y)) or not ln.clean_text:
+            if not (pinned_y < ln.cy < (projects_header_y or bottom_limit_y)) or not ln.clean_text:
                 continue
             if ln.clean_text.casefold() in ("项目", "projects", "project"):
                 break
+            if project_key(ln.clean_text) in known_keys:
+                continue  # A pinned folder is not a conversation.
             entries.append(SidebarThread(ln.clean_text, (origin_x+ln.x1, origin_y+ln.y1, origin_x+ln.x2, origin_y+ln.y2),
                                          (origin_x+ln.cx, origin_y+ln.cy)))
         return header_title, [SidebarProject("__pinned__", (0,0,0,0), (0,0), entries)]
 
+    # A pinned section can contain whole projects, not only individual chats.
+    # Keep its rows separate so the first regular title cannot attach to a pin.
+    pinned_projects = []
+    if full_pinned and known_keys:
+        pinned_rows = [l for l in sb_lines if pinned_y < l.cy < projects_header_y and
+                       l.clean_text.casefold() not in ("项目", "projects", "project")]
+        pinned_projects = _group_sidebar_rows(pinned_rows, known_project_names, sidebar_w, h,
+                                              origin_x, origin_y, accessible_lines is not None, True, bar)
+        pinned_projects = [p for p in pinned_projects if project_key(p.name) in known_keys]
+
     if projects_header_y is not None:
-        start_y = projects_header_y + 8
+        start_y = projects_header_y
     elif top_nav_max_y is not None:
         # 仍在顶部导航区但未识别到「项目」字样，从顶部导航下方开始
-        start_y = top_nav_max_y + 4
+        start_y = top_nav_max_y
     else:
         # 侧边栏已经向下滚动，「新聊天/置顶/项目」都已滚出视口 -> 从 Codex 顶栏下方开始全量扫描
         start_y = int(h * 0.105)
 
     raw_rows = [
         ln for ln in sb_lines
-        if start_y < ln.y1 < bottom_limit_y and ln.clean_text
+        if start_y < ln.cy < bottom_limit_y and ln.clean_text
     ]
+    regular = _group_sidebar_rows(raw_rows, known_project_names, sidebar_w, h,
+                                  origin_x, origin_y, accessible_lines is not None,
+                                  projects_header_y is not None, bar)
+    return header_title, pinned_projects + regular
+
+
+def _group_sidebar_rows(raw_rows, known_project_names, sidebar_w, h, origin_x, origin_y,
+                        accessible, has_heading, bar):
+    known_keys = {project_key(name) for name in known_project_names or []}
     raw_rows.sort(key=lambda ln: (ln.y1, ln.x1))
 
     merged_rows: list[OcrLine] = []
-    row_merge_tol = max(10, int(h * 0.012))
+    row_merge_tol = max(5, round(bar * 0.33)) if bar else max(10, int(h * 0.012))
     for ln in raw_rows:
         if merged_rows and abs(ln.cy - merged_rows[-1].cy) <= row_merge_tol:
             prev = merged_rows[-1]
@@ -1556,7 +1659,7 @@ def parse_codex_sidebar_and_header(
             merged_rows.append(ln)
 
     if not merged_rows:
-        return header_title, []
+        return []
 
     gaps = [merged_rows[i].cy - merged_rows[i - 1].cy for i in range(1, len(merged_rows))]
     valid_gaps = [g for g in gaps if g > 12]
@@ -1589,11 +1692,11 @@ def parse_codex_sidebar_and_header(
         matches_known_db = _is_known_project(row.raw_text)
 
         # 若侧边栏已向下滚动，第一条可见行可能是上一个项目的子会话而非项目名；有本地项目库时优先以项目库和缩进判断
-        if accessible_lines is not None and known_keys:
+        if accessible and known_keys:
             # UIA rows were filtered to exact project and conversation names.
             # Button bounds often have identical indentation for both.
             is_project = project_key(row.clean_text) in known_keys
-        elif idx == 0 and projects_header_y is None and known_norm_set and not (matches_known_db or has_icon_prefix or is_left_aligned):
+        elif idx == 0 and not has_heading and known_norm_set and not (matches_known_db or has_icon_prefix or is_left_aligned):
             is_project = False
         else:
             is_project = matches_known_db or (idx == 0) or has_icon_prefix or is_left_aligned or has_section_gap
@@ -1642,4 +1745,4 @@ def parse_codex_sidebar_and_header(
                     )
                 )
 
-    return header_title, projects
+    return projects

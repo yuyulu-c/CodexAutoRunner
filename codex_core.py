@@ -2375,6 +2375,13 @@ class CodexAutomationRunner:
         wr = get_rect_tuple(win)
         titles = [t.title for p in local_projects for t in p.threads]
         known_keys = {project_key(n) for n in known_names}
+        desired = pinned_title or wanted_title
+        folder = "__pinned__" if pinned_title else project_key(proj_kw)
+
+        def target_rows(rows, title):
+            return [row for row in rows if project_key(row.name) == folder and
+                    (not title or any(matches_unique_title(t.title, title, titles) for t in row.threads))]
+
         projects = []
         restored = False
         anchor_seen = False
@@ -2399,7 +2406,8 @@ class CodexAutomationRunner:
                 scans += 1
                 _, projects = parse_codex_sidebar_and_header(
                     shot, wr[0], wr[1], known_project_names=known_names,
-                    sidebar_only=True, pinned_only=bool(pinned_title), diagnostics=info)
+                    sidebar_only=True, pinned_only=bool(pinned_title), diagnostics=info,
+                    known_thread_titles=titles)
                 if info.get("chatgpt"):
                     if not restored and self._restore_project_navigation(win):
                         restored = True
@@ -2407,19 +2415,23 @@ class CodexAutomationRunner:
                         continue
                     raise InstanceWindowError("左上角仍为 ChatGPT，尚未进入 Codex 项目侧栏")
                 has_known = info.get("known") or any(project_key(p.name) in known_keys for p in projects)
-                if not has_known or wanted_title or prefer_controls:
+                # Seeing *another* known folder says nothing about the target.
+                # Resolve the current screen through UIA before moving the wheel.
+                detected = target_rows(projects, desired)
+                if prefer_controls or len(detected) != 1 or not detected[0].threads:
                     controls = self._sidebar_controls(win, wr, info.get("width", int(shot.width*0.22)), known_names, titles)
                     if controls:
                         accessible_info = {}
                         _, accessible = parse_codex_sidebar_and_header(
                             shot, wr[0], wr[1], known_project_names=known_names, sidebar_only=True,
                             pinned_only=bool(pinned_title), accessible_lines=controls, diagnostics=accessible_info)
-                        desired = pinned_title or wanted_title
-                        if any((p.name == "__pinned__" if pinned_title else project_key(p.name) == project_key(proj_kw))
-                               and (not desired or any(matches_unique_title(t.title, desired, titles)
-                                                       for t in p.threads)) for p in accessible):
+                        candidates = target_rows(accessible, desired)
+                        if len(candidates) == 1 and (not detected or candidates[0].threads):
                             projects = accessible
                             self.log("侧栏 OCR 未命中，改用窗口内可见的辅助功能控件。", "INFO")
+                        for key in ("pinned_visible", "full_pinned"):
+                            if accessible_info.get(key):
+                                info[key] = True
                         has_known = has_known or accessible_info["known"] or accessible_info["section"]
                 if not self._foreground(win) or get_rect_tuple(win) != wr or self._is_stopped():
                     return None, target_local, "", []
@@ -2443,25 +2455,32 @@ class CodexAutomationRunner:
                     if not info.get("divider"):
                         self._sleep(0.5)
                         continue
-                if pinned_title:
-                    hits = [p for p in projects if p.name == "__pinned__" and any(
-                        matches_unique_title(t.title, pinned_title, titles) for t in p.threads)]
-                else:
-                    hits = [p for p in projects if project_key(p.name) == project_key(proj_kw)]
+                hits = target_rows(projects, pinned_title)
                 if len(hits) == 1:
                     p = hits[0]
                     if wanted_title and any(matches_unique_title(t.title, wanted_title, titles) for t in p.threads):
                         return p, target_local, "", projects
+                    if wanted_title and any(project_key(row.name) in known_keys and row.center[1] > p.center[1]
+                                            for row in projects):
+                        # The following folder is already visible. Scrolling cannot
+                        # reveal a missing row between two visible folders.
+                        return None, target_local, "", projects
                     # Reveal the rows below a project clipped by the bottom edge.
                     if not wanted_title and (pinned_title or p.threads or p.center[1] < wr[1] + (wr[3]-wr[1])*0.72 or direction < 0 and unchanged):
                         return p, target_local, "", projects
                     if direction > 0:
                         break
+                if pinned_title and info.get("full_pinned"):
+                    return None, target_local, "", projects
+                if direction > 0 and info.get("pinned_visible"):
+                    break  # Already at the pinned section; never scroll above it.
                 # A blank OCR result is not proof that scrolling has reached the edge.
                 strip = shot.crop((0, int(shot.height * 0.25), info.get("width", int(shot.width*0.18)), int(shot.height * 0.88)))
                 signature = np.asarray(strip.convert("L").resize((70, 120)), dtype=np.int16)
                 unchanged = unchanged + 1 if previous is not None and np.abs(signature-previous).mean() < 0.7 else 0
                 if unchanged >= 2 or page == max_scroll_pages:
+                    if pinned_title and direction > 0 and not info.get("pinned_visible"):
+                        return None, target_local, "", projects
                     break
                 previous = signature
                 if not self._foreground(win) or get_rect_tuple(win) != wr or self._is_stopped():

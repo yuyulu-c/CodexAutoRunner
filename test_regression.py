@@ -1050,6 +1050,86 @@ class SchedulingTests(Sandbox):
             paste.assert_called_once()
             ui.press.assert_called_once_with("enter")
 
+    def test_compact_header_measured_before_dpi_guess(self):
+        shot = Image.new("L",(1280,764),255)
+        shot.paste(249,(0,0,180,764))
+        shot.paste(249,(0,0,1280,26))
+        shot.paste(241,(180,26,1280,27))
+        shot.paste(50,(196,40,290,51))
+        shot.paste(100,(298,44,299,45))
+        shot.paste(100,(299,45,301,46))
+        shot.paste(100,(301,44,302,45))
+        for dpi in (0,96,120,144):
+            self.assertEqual(bridge.header_box(shot,dpi),(196,31,290,55))
+
+    def test_compact_sidebar_two_pass_names_and_missing_tile(self):
+        shot = Image.new("L",(1280,764),255)
+        shot.paste(249,(0,0,180,764))
+        shot.paste(249,(0,0,1280,26))
+        first = []
+        for x,y,label in [(12,390,"项目"),(31,416,"test 1"),(31,439,"错字"),
+                          (14,469,"0 test"),(33,491,"另一行")]:
+            shot.paste(60,(30,y-5,66,y+5))
+            first.append(bridge.OcrLine(3*x,3*(y-5),220,3*(y+5),label,label))
+        def second(label,idx):
+            return bridge.OcrLine(40,40+120*idx,184,80+120*idx,label,label)
+        # The third tile was omitted: the fourth must stay under the second folder.
+        tiles = [second("testl",0),second("完整标题",1),second("另一个标题",3)]
+        def parse(names):
+            with patch.object(bridge,"run_windows_ocr",side_effect=[first,tiles]) as ocr:
+                _, rows = bridge.parse_codex_sidebar_and_header(shot,100,50,names,sidebar_only=True)
+                self.assertEqual(ocr.call_args_list[0].args[0].size,(540,2292))
+                return rows
+        rows = parse(["test","test1"])
+        self.assertEqual([(p.name,p.center[1]) for p in rows],[("test1",466),("test",519)])
+        self.assertEqual([(p.threads[0].title,p.threads[0].center[1]) for p in rows],
+                         [("完整标题",489),("另一个标题",541)])
+        for competing in ("testl","test 1"):
+            self.assertNotIn("test1",[row.name for row in parse(["test","test1",competing])])
+
+    def test_pinned_folders_and_touching_first_regular_row(self):
+        shot = Image.new("RGB",(1280,764))
+        labels = [(198,"置顶"),(218,"Pinned title"),(238,"Pinned folder"),(258,"Thread A"),
+                  (278,"项目"),(298,"test1"),(318,"Thread B"),(338,"test"),(358,"Thread C")]
+        lines = [bridge.OcrLine(14,y,136,y+20,s,s) for y,s in labels]
+        names = ["Pinned folder","test","test1"]
+        _, rows = bridge.parse_codex_sidebar_and_header(shot,0,0,names,True,accessible_lines=lines)
+        self.assertEqual([(p.name,[t.title for t in p.threads]) for p in rows],
+                         [("Pinned folder",["Thread A"]),("test1",["Thread B"]),("test",["Thread C"])])
+        _, pins = bridge.parse_codex_sidebar_and_header(shot,0,0,names,True,True,accessible_lines=lines)
+        self.assertEqual([t.title for t in pins[0].threads],["Pinned title","Thread A"])
+
+    def test_visible_other_folder_does_not_skip_target_control_before_scroll(self):
+        shot = Image.new("RGB",(1280,764))
+        projects = [bridge.LocalCodexProject(str(idx),name,idx) for idx,name in enumerate(["test","test1"])]
+        lines = [bridge.OcrLine(12,y,58,y+12,n,n) for y,n in [(382,"项目"),(408,"3 testl"),(460,"test")]]
+        controls = [bridge.OcrLine(6,y,166,y+23,n,n) for y,n in [(380,"项目"),(403,"test1"),(455,"test")]]
+        with patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
+                patch.object(core,"get_rect_tuple",return_value=(0,0,*shot.size)),patch.object(core,"focus_window",return_value=True), \
+                patch.object(core,"pyautogui") as ui,patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
+                patch.object(bridge,"run_windows_ocr",return_value=lines), \
+                patch.object(self.runner,"_sidebar_controls",return_value=controls) as fallback, \
+                patch.object(core,"load_codex_local_projects",return_value=projects):
+            hit = self.runner._locate_project_in_sidebar(Mock(),"test1")[0]
+            self.assertEqual((hit.name,hit.center[1]),("test1",414))
+            fallback.assert_called_once()
+            self.assertFalse(ui.mock_calls)
+
+    def test_complete_pinned_or_folder_miss_does_not_sweep_entire_list(self):
+        shot = Image.new("RGB",(1280,764))
+        projects = [bridge.LocalCodexProject(str(idx),name,idx) for idx,name in enumerate(["test","test1"])]
+        projects[0].threads = [bridge.LocalCodexThread("id","Missing")]
+        lines = [bridge.OcrLine(12,y,58,y+12,n,n) for y,n in
+                 [(210,"置顶"),(260,"Other"),(382,"项目"),(408,"test"),(460,"test1")]]
+        with patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
+                patch.object(core,"get_rect_tuple",return_value=(0,0,*shot.size)),patch.object(core,"focus_window",return_value=True), \
+                patch.object(core,"pyautogui") as ui,patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
+                patch.object(bridge,"run_windows_ocr",return_value=lines),patch.object(self.runner,"_sidebar_controls",return_value=[]), \
+                patch.object(core,"load_codex_local_projects",return_value=projects):
+            for arg in ("pinned_title","wanted_title"):
+                self.assertIsNone(self.runner._locate_project_in_sidebar(Mock(),"test",**{arg:"Missing"})[0])
+            self.assertFalse(ui.mock_calls)
+
     def test_bottom_return_to_top_then_down(self):
         local = bridge.LocalCodexProject("p","A",0)
         wr = (0,0,1600,1000)
@@ -1057,6 +1137,7 @@ class SchedulingTests(Sandbox):
         match = bridge.SidebarProject("A",(0,0,0,0),(100,450))
         pages = [("", [bridge.SidebarProject("AA",(0,0,0,0),(100,450))])]*4 + [("",[match])]
         with patch.object(self.runner,"_restore_project_navigation",return_value=False), \
+                patch.object(self.runner,"_sidebar_controls",return_value=[]), \
                 patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
                 patch.object(core,"get_rect_tuple",return_value=wr),patch.object(core,"focus_window",return_value=True), \
                 patch.object(core,"pyautogui") as ui,patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
