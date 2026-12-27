@@ -28,9 +28,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "2.0.3"
+APP_VERSION = "2.0.4"
 DEFAULT_GITHUB_REPO = "yuyulu-c/CodexAutoRunner"
-PRESERVE_USER_FILES = {"config.json", "accounts_store.json", "run.log", "codex_inspect_debug.png"}
+PRESERVE_USER_FILES = {"config.json", "accounts_store.json", "run.log", "codex_inspect_debug.png",
+                       "auth.json", "runtime_instances.json", "config.toml", "_autostart_once"}
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -110,39 +111,56 @@ def parse_semver(version: str) -> tuple[int, int, int]:
     return (int(m.group(1) or 0), int(m.group(2) or 0), int(m.group(3) or 0))
 
 
+def _registered_install_dirs():
+    if os.name != "nt":
+        return
+    import winreg
+    key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexAutoRunner_is1"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view) as entry:
+                    location = winreg.QueryValueEx(entry, "InstallLocation")[0]
+                    if isinstance(location, str) and Path(location).is_absolute():
+                        yield Path(location)
+            except OSError:
+                continue
+
+
+def is_installed_copy(app_dir: Path) -> bool:
+    # A portable copy may coexist with an installation or contain copied unins files.
+    try:
+        return (any(app_dir.samefile(path) for path in _registered_install_dirs() if path.is_dir())
+                and any(p.with_suffix(".dat").is_file() for p in app_dir.glob("unins???.exe") if p.is_file()))
+    except OSError:
+        return False
+
+
 def select_best_release_asset(
     assets: list[dict],
     is_frozen: bool = True,
+    app_dir: Optional[Path] = None,
 ) -> tuple[str, str, int]:
     """
     从 GitHub Release assets 中选择最合适的安装包：
-      - 打包版优先选 `*Setup*.exe`，其次选 `*Win64*.zip` / `*.zip`；
-      - 源码运行优先选 `*.zip`。
+      - 安装目录与卸载记录匹配才允许选 EXE；其他情况只使用 ZIP 原地更新。
     """
     if not assets:
         return "", "", 0
+    installed = is_frozen and is_installed_copy(app_dir or Path(sys.executable).parent)
 
     def _score(item: dict) -> int:
         name = str(item.get("name") or "").lower()
         url = str(item.get("browser_download_url") or "")
         if not _valid_part(name) or not url:
             return -1
-        if is_frozen:
-            if name.endswith(".exe") and ("setup" in name or "install" in name):
+        if installed and name.endswith(".exe"):
+            if "setup" in name or "install" in name:
                 return 100
-            if name.endswith(".zip") and ("win64" in name or "win" in name):
-                return 85
-            if name.endswith(".zip"):
-                return 70
-            if name.endswith(".exe"):
-                return 60
-        else:
-            if name.endswith(".zip") and ("win64" in name or "codex" in name):
-                return 95
-            if name.endswith(".zip"):
-                return 80
-            if name.endswith(".exe") and ("setup" in name or "install" in name):
-                return 65
+            if re.fullmatch(r"codexautorunner-v\d+\.\d+\.\d+\.exe", name):
+                return 98
+        if name.endswith(".zip"):
+            return 95 if "win64" in name else 80
         return -1
 
     ranked = sorted(assets, key=_score, reverse=True)
@@ -378,12 +396,16 @@ def apply_downloaded_update(
     """
     suffix = downloaded_file.suffix.lower()
     if suffix == ".exe":
+        if not is_installed_copy(app_dir):
+            raise ValueError("当前目录没有匹配的安装记录，请使用 ZIP 原地更新")
         subprocess.Popen(
             [
                 str(downloaded_file),
                 "/SILENT",
+                "/DIR=" + str(app_dir.resolve()),
+                "/NORESTART",
                 "/CLOSEAPPLICATIONS",
-                "/RESTARTAPPLICATIONS",
+                "/NORESTARTAPPLICATIONS",
             ],
             creationflags=CREATE_NO_WINDOW,
         )

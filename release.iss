@@ -1,13 +1,13 @@
 [Setup]
 AppId=CodexAutoRunner
 AppName=CodexAutoRunner
-AppVersion=2.0.3
+AppVersion=2.0.4
 DefaultDirName={localappdata}\Programs\CodexAutoRunner
 DefaultGroupName=CodexAutoRunner
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-OutputBaseFilename=CodexAutoRunner-Setup-v2.0.3
+OutputBaseFilename=CodexAutoRunner-Setup-v2.0.4
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -17,7 +17,7 @@ CloseApplications=yes
 RestartApplications=no
 
 [Files]
-Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#Payload}\*"; DestDir: "{app}"; Excludes: "config.json,accounts_store.json,run.log,auth.json,config.toml,runtime_instances.json,codex_inspect_debug.png,_autostart_once"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\CodexAutoRunner"; Filename: "{app}\CodexAutoRunner.exe"

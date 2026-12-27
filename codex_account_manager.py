@@ -145,7 +145,16 @@ def _atomic_write_json(path: Path, payload: dict[str, Any], make_backup: bool = 
     try:
         with tmp.open("x", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        # Windows readers can briefly hold a handle without FILE_SHARE_DELETE.
+        # Keep the old store intact on permanent failures, never truncate it.
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.025 * 2**attempt)
     finally:
         tmp.unlink(missing_ok=True)
 

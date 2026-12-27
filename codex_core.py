@@ -73,6 +73,8 @@ from relayshift_bridge import (
     project_key,
     matches_unique_title,
     read_header,
+    rollout_confirms_prompt,
+    run_windows_ocr,
     ocr_check_card_for_network_issue,
     ocr_check_card_for_quota_banner,
     parse_codex_sidebar_and_header,
@@ -756,8 +758,25 @@ class _WIN_RECT(ctypes.Structure):
     _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
 
+class _MONITOR_INFO(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("monitor", _WIN_RECT), ("work", _WIN_RECT), ("flags", ctypes.c_uint32)]
+
+
+def _centered_window(wr, wa, dpi=96):
+    width, height = wa.right - wa.left, wa.bottom - wa.top
+    if width <= 40 or height <= 40 or wr.right <= wr.left or wr.bottom <= wr.top:
+        return None
+    w = min(width - 16, max(wr.right - wr.left, int(1060 * dpi / 96)))
+    h = min(height - 16, max(wr.bottom - wr.top, int(680 * dpi / 96)))
+    x, y = wa.left + (width - w)//2, wa.top + (height - h)//2
+    if (w == wr.right - wr.left and h == wr.bottom - wr.top
+            and abs(x - wr.left) <= 4 and abs(y - wr.top) <= 4):
+        return None
+    return x, y, w, h
+
+
 def _ensure_window_inside_work_area(hwnd: int) -> None:
-    """若 Codex 窗口底部滑到 Windows 任务栏下方导致输入框被遮挡，自动将其温柔移回可见工作区内。"""
+    """Centre only the bound, restored document on its own monitor before measuring it."""
     if not hwnd:
         return
     user32 = ctypes.windll.user32
@@ -766,23 +785,21 @@ def _ensure_window_inside_work_area(hwnd: int) -> None:
     wa = _WIN_RECT()
     wr = _WIN_RECT()
     try:
-        if not user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0):
+        info = _MONITOR_INFO()
+        info.size = ctypes.sizeof(info)
+        user32.MonitorFromWindow.restype = ctypes.c_void_p
+        monitor = user32.MonitorFromWindow(hwnd, 2)
+        if monitor and user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info)):
+            wa = info.work
+        elif not user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0):
             return
         if not user32.GetWindowRect(hwnd, ctypes.byref(wr)):
             return
-        ww = wr.right - wr.left
-        wh = wr.bottom - wr.top
-        work_w = wa.right - wa.left
-        work_h = wa.bottom - wa.top
-        if ww <= 0 or wh <= 0 or work_w <= 0 or work_h <= 0:
+        dpi = getattr(user32, "GetDpiForWindow", lambda _: 96)(hwnd) or 96
+        target = _centered_window(wr, wa, dpi)
+        if not target:
             return
-        if wr.bottom <= wa.bottom - 4 and wr.top >= wa.top and wr.right <= wa.right + 12 and wr.left >= wa.left - 12:
-            return
-        new_w = min(ww, work_w - 20)
-        new_h = min(wh, work_h - 20)
-        new_x = max(wa.left + 8, min(wr.left, wa.right - new_w - 8))
-        new_y = max(wa.top + 8, min(wr.top, wa.bottom - new_h - 8))
-        user32.SetWindowPos(hwnd, 0, int(new_x), int(new_y), int(new_w), int(new_h), 0x0004 | SWP_SHOWWINDOW)
+        user32.SetWindowPos(hwnd, 0, *target, 0x0004 | SWP_SHOWWINDOW)
         time.sleep(0.25)
     except Exception:
         pass
@@ -2008,6 +2025,50 @@ class CodexAutomationRunner:
                 self.log(f"启动 {target} 失败 ({exc})，尝试下一个候选...", "WARN")
         return False
 
+    def switch_default_account(self, account_mgr, multi_mgr, account_id: str, backend: str, relay_dir: str) -> bool:
+        """Manual switches share the dispatch lock with the queue, including other runner copies."""
+        with FileLock(Path.home() / ".codex_auto_runner" / "dispatch.lock", timeout=0), auto.UIAutomationInitializerInThread():
+            if backend not in ("native", "cockpit") or not account_id:
+                raise RuntimeError("账号来源不明确，请刷新")
+            relay = RelayShiftClient(relay_dir) if backend == "cockpit" else None
+
+            def bound():
+                return relay.get_codex_status().get("boundAccountId") if relay else account_mgr.get_bound_account_id()
+
+            previous = bound()
+            if previous == account_id:
+                return False
+            handle = multi_mgr.get_default_instance()
+            before = multi_mgr.find_running_instance_pids(handle)
+            if before and not previous:
+                raise RuntimeError("无法验证正在运行的默认账号，已取消切换")
+            work = get_codex_work_status(codex_dir=handle.codex_home, scope="any")
+            if work.is_working or work.uncertain:
+                raise RuntimeError("默认实例有活跃任务或工作态未知，请等待结束")
+            restart = True
+            if relay:
+                if multi_mgr.find_running_instance_pids(multi_mgr.get_isolated_instance(account_id)):
+                    raise RuntimeError("该账号已有独立实例，请先关闭其空闲窗口")
+                if bound() != previous:
+                    raise RuntimeError("默认账号绑定已变化，请重新选择")
+                work = get_codex_work_status(codex_dir=handle.codex_home, scope="any")
+                if work.is_working or work.uncertain:
+                    raise RuntimeError("切号前检测到工作态变化")
+                result = relay.switch_codex_account(account_id, launch=False)
+                self._sleep(3)
+                after = multi_mgr.find_running_instance_pids(handle)
+                restart = result.get("need_manual_restart_codex") or not after or bool(before & after)
+            elif not multi_mgr.bind_default_for_switch(account_mgr, account_id, previous):
+                return False
+            if bound() != account_id:
+                raise RuntimeError("未能确认目标账号，未重启窗口")
+            if restart:
+                self._restart_codex_desktop("", "", multi_mgr=multi_mgr)
+            self._ensure_codex_open("", "", "", instance_handle=handle, multi_mgr=multi_mgr, account_mgr=account_mgr)
+            if bound() != account_id:
+                raise RuntimeError("重启后账号绑定不一致，请检查默认窗口")
+            return True
+
     def _restart_codex_desktop(
         self,
         explicit_exe: str,
@@ -2025,26 +2086,111 @@ class CodexAutomationRunner:
             raise RuntimeError("默认实例仍在运行，无法安全重启")
         self._launch_codex_app(explicit_exe, cached_exe, mgr)
 
-    def _restore_project_navigation(self, win) -> bool:
-        # Only named navigation controls, never click inside a Dot conversation.
-        left, top, right, bottom = get_rect_tuple(win)
+    @staticmethod
+    def _nav_label(text):
+        label = re.sub(r"\s+", "", text or "").casefold()
+        label = re.sub(r"^(?:切换到|切换至|switchto|[○●◎✓])(?=codex$)", "", label)
+        return re.sub(r"^(chatgpt|codex)[v∨⌄▾▼﹀]$", r"\1", label)
+
+    def _navigation_items(self, win, wr, *, menu=False):
+        """Only product controls in the top left, never a message mentioning Codex."""
+        left, top, right, bottom = wr
+        width = min(420, int((right-left)*0.40))
+        height = min(460 if menu else 156, int((bottom-top)*0.55))
+        labels = {"codex", "chatgpt", "显示侧边栏", "展开侧边栏", "打开侧边栏", "showsidebar", "opensidebar", "expandsidebar"}
+        items = []
+        deadline = time.monotonic() + 1.2
         try:
-            deadline = time.monotonic() + 1.5
-            for idx, (ctrl, _) in enumerate(auto.WalkControl(win, maxDepth=12, includeTop=False)):
-                if idx >= 350 or time.monotonic() >= deadline or self._is_stopped():
+            for idx, (ctrl, _) in enumerate(auto.WalkControl(win, maxDepth=18, includeTop=False)):
+                if idx >= 450 or time.monotonic() >= deadline or self._is_stopped():
                     break
-                if ctrl.ControlTypeName not in ("ButtonControl", "TabItemControl"):
+                kind = ctrl.ControlTypeName
+                if kind not in ("ButtonControl", "TabItemControl", "MenuItemControl", "ListItemControl", "TextControl"):
                     continue
-                if (ctrl.Name or "").strip().casefold() not in ("codex", "显示侧边栏", "展开侧边栏", "show sidebar", "open sidebar"):
+                label = self._nav_label(ctrl.Name)
+                if label not in labels or ctrl.IsOffscreen:
                     continue
+                if kind == "TabItemControl" and label == "codex":
+                    try:
+                        if ctrl.GetSelectionItemPattern().IsSelected is True:
+                            kind = "SelectedTab"
+                    except Exception:
+                        pass
                 x1, y1, x2, y2 = get_rect_tuple(ctrl)
-                if (left <= x1 < x2 <= left + (right-left)*0.28 and top <= y1 < y2 <= top + (bottom-top)*0.32
-                        and self._foreground(win)):
-                    pyautogui.click((x1+x2)//2, (y1+y2)//2)
-                    return True
+                if (left <= x1 < x2 <= left+width and top <= y1 < y2 <= top+height
+                        and 7 <= y2-y1 <= 90 and x1-left < 145):
+                    items.append((label, kind, (x1+x2)//2, (y1+y2)//2))
         except Exception:
             pass
-        return False
+        if (not menu and items) or (menu and any(i[0] == "codex" for i in items)):
+            return items
+        if not self._foreground(win) or self._is_stopped() or get_rect_tuple(win) != wr:
+            return []
+        try:
+            shot = ImageGrab.grab(bbox=(left, top, left+width, top+height), all_screens=True)
+            for ln in run_windows_ocr(shot):
+                label = self._nav_label(ln.clean_text)
+                if label in ("chatgpt", "codex") and ln.x1 < 125 and ln.cy >= 30:
+                    items.append((label, "ocr", left+ln.cx, top+ln.cy))
+        except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError):
+            pass
+        return items
+
+    def _restore_project_navigation(self, win) -> bool:
+        wr = get_rect_tuple(win)
+        if wr[2]-wr[0] < 400 or wr[3]-wr[1] < 300 or not self._foreground(win):
+            return False
+
+        def click(item):
+            if self._is_stopped():
+                raise TaskStoppedError()
+            if not self._foreground(win) or get_rect_tuple(win) != wr:
+                raise InstanceWindowError("恢复导航时窗口焦点或位置变化，已取消点击")
+            pyautogui.click(item[2], item[3])
+            self._sleep(0.45)
+
+        items = self._navigation_items(win, wr)
+        show = next((i for i in items if i[0] not in ("codex", "chatgpt") and i[1] == "ButtonControl"), None)
+        if show:
+            click(show)
+            self.log("已展开目标窗口的侧栏，重新检查工作区。", "INFO")
+            items = self._navigation_items(win, wr)
+        if any(i[1] == "SelectedTab" for i in items):
+            return bool(show)
+        chat = next((i for i in items if i[0] == "chatgpt" and i[1] != "MenuItemControl"), None)
+        tab = next((i for i in items if i[0] == "codex" and i[1] == "TabItemControl"), None)
+        if not chat and not tab:
+            return bool(show)
+        if tab:
+            # Do not toggle an already open Codex selector.
+            if not chat and any(i[0] == "codex" and i[1] == "ButtonControl" for i in items):
+                return bool(show)
+            click(tab)
+        else:
+            self.log("检测到左上角为 ChatGPT，正在切换至 Codex 工作区。", "INFO")
+            # A menu already left open by the previous attempt should not be toggled shut.
+            opened = any(i[0] == "codex" and i[1] == "MenuItemControl" for i in items)
+            if not opened:
+                click(chat)
+            for _ in range(3):
+                menu = self._navigation_items(win, wr, menu=True)
+                choices = [i for i in menu if i[0] == "codex" and i[3] > chat[3]+12
+                           and (i[1] == "MenuItemControl" or not any(
+                               j[0] == "codex" and abs(j[3]-i[3]) < 12 for j in items))]
+                if choices and max(i[3] for i in choices)-min(i[3] for i in choices) < 14:
+                    click(choices[0])
+                    break
+                self._sleep(0.3)
+            else:
+                raise InstanceWindowError("已展开 ChatGPT 菜单，但没有唯一可见的 Codex 选项")
+        for _ in range(3):
+            fresh = self._navigation_items(win, wr)
+            if (any(i[0] == "codex" for i in fresh) and
+                    not any(i[0] == "chatgpt" and i[1] != "TabItemControl" for i in fresh)):
+                self.log("已确认 Codex 工作区，重新读取项目列表。", "INFO")
+                return True
+            self._sleep(0.4)
+        raise InstanceWindowError("切换工作区后未确认 Codex 标识，禁止在 ChatGPT 页面发送")
 
     def _recover_background_window(self, mgr, handle, allowed: set[int]) -> bool:
         if desktop_windows(allowed):
@@ -2085,9 +2231,16 @@ class CodexAutomationRunner:
         names = [p.name for p in load_codex_local_projects(home)]
         if not names:
             return False
-        _, projects = parse_codex_sidebar_and_header(shot, wr[0], wr[1], names, sidebar_only=True)
+        info = {}
+        _, projects = parse_codex_sidebar_and_header(shot, wr[0], wr[1], names, sidebar_only=True, diagnostics=info)
+        if info.get("chatgpt"):
+            return False
         keys = {project_key(name) for name in names}
-        return any(project_key(p.name) in keys for p in projects) and self._foreground(win)
+        ready = any(project_key(p.name) in keys for p in projects)
+        if not ready:
+            rows = self._sidebar_controls(win, wr, info["width"], names, [])
+            ready = any(project_key(row.clean_text) in keys for row in rows)
+        return ready and self._foreground(win) and get_rect_tuple(win) == wr
 
     def _ensure_codex_open(
         self,
@@ -2117,7 +2270,7 @@ class CodexAutomationRunner:
         render_scans = 0
         reason = "未发现目标进程"
         deadline = time.monotonic() + wait_timeout
-        restored = False
+        checked_hwnd = None
         while time.monotonic() < deadline:
             if self._is_stopped():
                 raise TaskStoppedError()
@@ -2138,6 +2291,13 @@ class CodexAutomationRunner:
                     reason = "已找到窗口，但未能切换到前台"
                     if focus_window(win):
                         reason = "窗口已在前台，输入区和项目侧栏尚未就绪"
+                        # ChatGPT has a composer too. Check the product before accepting that signal.
+                        if checked_hwnd != win.NativeWindowHandle or render_scans in (1, 4, 9):
+                            checked_hwnd = win.NativeWindowHandle
+                            if self._restore_project_navigation(win):
+                                self._sleep(0.6)
+                                render_scans = 0
+                                continue
                         state = scan_codex_ui(win, retry_for_electron=False, with_visual=True)
                         if (state.conversation_locked is True or state.input_control is not None
                                 or state.visual or state.ocr_input_point):
@@ -2145,8 +2305,6 @@ class CodexAutomationRunner:
                         render_scans += 1
                         if render_scans >= 2 and self._sidebar_ready(win, handle.codex_home):
                             return win, proc, exe or cached_exe
-                        if not restored:
-                            restored = self._restore_project_navigation(win)
             except (TaskStoppedError, InstanceWindowError):
                 raise
             except Exception as exc:
@@ -2240,6 +2398,12 @@ class CodexAutomationRunner:
                 _, projects = parse_codex_sidebar_and_header(
                     shot, wr[0], wr[1], known_project_names=known_names,
                     sidebar_only=True, pinned_only=bool(pinned_title), diagnostics=info)
+                if info.get("chatgpt"):
+                    if not restored and self._restore_project_navigation(win):
+                        restored = True
+                        self._sleep(0.6)
+                        continue
+                    raise InstanceWindowError("左上角仍为 ChatGPT，尚未进入 Codex 项目侧栏")
                 has_known = info.get("known") or any(project_key(p.name) in known_keys for p in projects)
                 if not has_known or wanted_title or prefer_controls:
                     controls = self._sidebar_controls(win, wr, info.get("width", int(shot.width*0.22)), known_names, titles)
@@ -2597,7 +2761,7 @@ class CodexAutomationRunner:
         pt = resolve_input_click_point(state, single_line_bias=single_line_bias, allow_fallback=False)
         if pt is None:
             return None
-        if not self._foreground(win):
+        if not self._foreground(win) or get_rect_tuple(win) != state.window_rect:
             return None
         x, y, src = pt
         pyautogui.click(x, y)
@@ -2610,12 +2774,12 @@ class CodexAutomationRunner:
         send_ts: float,
         target_project: str,
         thread_keyword: str,
+        expected_text: str,
         timeout_sec: float = 12.0,
         codex_home: Optional[Path] = None,
     ) -> bool:
         """
-        通过 Codex 本地 rollout-*.jsonl 确认是否真正触发了新回合 (task_started / user_message)。
-        这是最权威的真值校验，完全不受显示器分辨率变化或剪贴板误选影响。
+        仅认可目标会话新回合内与本次指令相同的用户消息。
         """
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
@@ -2629,16 +2793,7 @@ class CodexAutomationRunner:
                     or (self._thread_id and cur.thread_id != self._thread_id)):
                 self._sleep(1.0)
                 continue
-            new_started_event = (
-                cur.last_event == "task_started" and cur.file_mtime >= send_ts - 1
-                and (cur.last_event_ts != pre_work.last_event_ts or cur.thread_id != pre_work.thread_id)
-            )
-            new_user_msg = (
-                bool(cur.last_user_msg_ts)
-                and (cur.last_user_msg_ts != pre_work.last_user_msg_ts or cur.thread_id != pre_work.thread_id)
-                and cur.file_mtime > send_ts - 2.0
-            )
-            if new_started_event or new_user_msg:
+            if rollout_confirms_prompt(cur, pre_work, send_ts, expected_text):
                 return True
             self._sleep(1.0)
         return False
@@ -2695,15 +2850,15 @@ class CodexAutomationRunner:
         if self._wait_rollout_started(
             pre_work=pre_work,
             send_ts=t0,
+            expected_text=before_text,
             target_project=cfg.target_project,
             thread_keyword=cfg.target_thread_keyword,
             timeout_sec=12.0,
             codex_home=codex_home,
         ):
-            return SendOutcome("confirmed", "本地 rollout 已确认新回合启动")
+            return SendOutcome("confirmed", "已在目标会话新回合中核实本次用户消息")
 
-        # 2) rollout 暂未落盘 -> 做 1 次 UI 校验（视觉停止按钮 / 输入框是否已清空）
-        return SendOutcome("uncertain", "未见目标实例与项目的新回合，请人工核对，已暂停且保留队列")
+        return SendOutcome("uncertain", "未确认目标会话收到本条指令，请人工核对，已暂停且保留队列")
 
     def _send_instruction_once(
         self,
@@ -3020,7 +3175,7 @@ class CodexAutomationRunner:
                 work_status=work_st,
             )
 
-    def run(self, cfg: RunConfig) -> int:
+    def run(self, cfg: RunConfig, *, head_once: bool = False) -> int:
         """
         主智能调度循环（v2.0：内置账号池 + 独立多开真并行 + 单任务指定账号 + 防卡死退避）：
           1. 队空自动完成退出；队首若为空白延时项则等上一项目完成后静默计时。
@@ -3040,11 +3195,14 @@ class CodexAutomationRunner:
                 default_thread=cfg.target_thread_keyword,
                 default_chat_mode=chat_mode,
             )
-            if self._peek_head_item() is None:
+            original_head = self._peek_head_item()
+            if original_head is None:
                 self.log("待发送指令队列为空，任务已直接结束。", "WARN")
                 self.emit_status(phase="队列为空（未发送）", next_target=None, completed_cycles=0, prompt_queue=[])
                 return 0
 
+            if head_once and original_head.is_wait:
+                raise RuntimeError("仅执行队首不允许跳过延时屏障")
             backend = (cfg.account_backend or "native").strip().lower()
             account_mgr = NativeAccountManager()
             multi_mgr = CodexMultiInstanceManager(max_parallel_instances=cfg.max_parallel_instances)
@@ -3096,6 +3254,9 @@ class CodexAutomationRunner:
                 with self._cond:
                     self._queue_changed = False
                 q_items = self._snapshot_queue_items()
+                if head_once and (not q_items or q_items[0] != original_head):
+                    self.log("队首任务已变化，已停止单条执行。", "WARN")
+                    return 0
                 if not q_items:
                     self.log(f"待发送指令队列已全部发送完成（共完成 {completed_cycles} 次），任务自动停止！", "SUCCESS")
                     self.emit_status(
@@ -3288,7 +3449,7 @@ class CodexAutomationRunner:
                         capacity=bool(iso and multi_mgr.has_capacity(iso, profiles)))
 
                 plan = select_dispatchable_queue_candidate(
-                    queue_items=q_items, accounts=accounts, bound_id=bound_id,
+                    queue_items=q_items[:1] if head_once else q_items, accounts=accounts, bound_id=bound_id,
                     priority_order=prio_order,
                     project_work_checker=lambda p, t: get_codex_work_status(p, t, scope="project"),
                     default_project=cfg.target_project, use_multi_account=cfg.use_relayshift,
@@ -3655,6 +3816,9 @@ class CodexAutomationRunner:
                         "SUCCESS",
                     )
                     self.emit_status(**status_updates)
+                    if head_once:
+                        self.emit_status(phase="队首已确认一次", next_target=None)
+                        return 0
 
                     if not remaining:
                         self.log(f"队列中全部 {completed_cycles} 条指令均已发送完毕，任务自动停止！", "SUCCESS")

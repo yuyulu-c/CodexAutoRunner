@@ -4,7 +4,7 @@ Codex 智能切号续跑客户端 (极简樱花粉白 · 手势与圆形花瓣�
 
 交互方式（所有详细说明仅输出到下方运行日志）：
   - 顶部主控区仅保留 3 个动画按钮：「开始/停止」（合并切换）、「刷新」（旋转动效）、「更多」（弹出五瓣圆形菜单：自检/预览/设置/目录/托盘）。
-  - 账号表：双击刷新账号，右键移除/恢复已删/打开设置。
+  - 账号表：双击切换默认账号，右键刷新/管理。
   - 队列区：项目/会话下拉（右键刷新本地项目）+ 弹性滑块模式选择（续旧/首新/每新）；
             双击队列项弹窗编辑，拖拽上下排序，Delete 删除，右键更多操作；
             预设下拉菜单一键套用/存删预设，圆形次数球左键循环/滚轮调数，入队左键加队尾、右键插队首。
@@ -231,6 +231,7 @@ class CodexClientApp:
         self._last_accounts: list[CodexAccountInfo] = []
         self._visible_account_ids: list[str] = []
         self._row_account_map: dict[str, tuple[str, str]] = {}
+        self._acc_press_id: Optional[str] = None
         self._prompt_queue: list[dict[str, Any]] = []
         self._prompt_presets: list[dict[str, str]] = [dict(p) for p in DEFAULT_PROMPT_PRESETS]
         self._editor_seed_text: str = "继续完成剩余部分, 不用向我确认"
@@ -294,7 +295,7 @@ class CodexClientApp:
         )
         self._append_log(
             "INFO",
-            f"[{datetime.now().strftime('%H:%M:%S')}] 操作指引：双击账号=刷新｜拖拽/右键账号=调优先级/管理｜双击队列=编辑/设额度条件｜拖拽队列=排序｜Del=删除｜空框点入队/右键队列/预设=插延时｜右键入队=插队首｜滚轮次数球=调次数｜「更多」打开圆形菜单。",
+            f"[{datetime.now().strftime('%H:%M:%S')}] 操作指引：双击账号=切换默认账号｜拖拽/右键账号=调优先级/管理｜双击队列=编辑/设额度条件｜拖拽队列=排序｜Del=删除｜空框点入队/右键队列/预设=插延时｜右键入队=插队首｜滚轮次数球=调次数｜「更多」打开圆形菜单。",
         )
 
         should_autostart = auto_start
@@ -421,7 +422,7 @@ class CodexClientApp:
         if not CONFIG_PATH.is_file():
             return
         try:
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
         except Exception:
             return
         self.var_account_backend.set(str(data.get("account_backend", "native") or "native"))
@@ -576,7 +577,7 @@ class CodexClientApp:
             return self._editor_seed_text
         return self.txt_queue_editor.get("1.0", "end").strip()
 
-    def _save_config(self, cfg: Optional[RunConfig] = None) -> None:
+    def _save_config(self, cfg: Optional[RunConfig] = None) -> bool:
         try:
             if cfg is None:
                 cfg = self._collect_config(require_nonempty_queue=False)
@@ -591,9 +592,15 @@ class CodexClientApp:
                 if p.get("name") and p.get("text")
             ]
             payload["editor_draft"] = self._get_editor_text()
+            if CONFIG_PATH.is_file():
+                previous = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+                if not isinstance(previous, dict):
+                    return False
+                payload = {**previous, **payload}
             _atomic_write_json(CONFIG_PATH, payload)
+            return True
         except Exception:
-            pass
+            return False
 
     # ------------------------------------------------------------------
     # 极简粉白卡片与徽章构建
@@ -737,7 +744,7 @@ class CodexClientApp:
         self.lbl_counter_pill.pack(anchor="e", pady=(2, 0))
 
         # --------------------------------------------------------------
-        # 卡片 1：账号表（双击刷新，右键移除/恢复/设置）
+        # 卡片 1：账号表（双击切号，右键刷新/管理）
         # --------------------------------------------------------------
         c1 = self._make_card(container, pady_bottom=10)
 
@@ -1442,6 +1449,8 @@ class CodexClientApp:
                             lbl_status.configure(text="等待监测线程停止...")
                             break
                         else:
+                            if not self._save_config():
+                                raise RuntimeError("无法保存当前配置，已取消更新，请检查配置文件或目录权限")
                             apply_downloaded_update(value, APP_DIR, os.getpid(), Path(sys.executable),
                                                     [] if IS_FROZEN else [str(Path(__file__).resolve())])
                             self._quit_completely()
@@ -1486,7 +1495,9 @@ class CodexClientApp:
                 if res.asset_name:
                     note_body = f"更新包：{res.asset_name} ({res.asset_size / 1048576:.1f} MB)\n\n" + note_body
                 _set_notes(note_body)
-                btn_dl.set_state(enabled=bool(res.asset_url), text="立即更新" if res.asset_url else "前往下载")
+                if not res.asset_url:
+                    _set_notes("没有适合当前目录的更新包。便携版需要 Win64 ZIP，未启动安装器。\n\n" + note_body)
+                btn_dl.set_state(enabled=True, text="立即更新" if res.asset_url else "前往下载")
             else:
                 lbl_status.configure(text=f"当前已是最新版本（v{res.current_version}，线上 {res.latest_version or '无'}）", fg=PALETTE["success"])
                 _set_notes(res.release_notes or "无需更新。")
@@ -1706,6 +1717,9 @@ class CodexClientApp:
             is_wait = sel_idx is not None and self._prompt_queue[sel_idx].get("kind") == "wait"
             menu.add_command(label="✎ 编辑", command=self._open_queue_item_editor)
             if not is_wait:
+                if sel_idx == 0 and not (self.is_running or self.is_busy_op or self._updating):
+                    menu.add_command(label="仅执行队首一次", command=lambda entry=self._prompt_queue[0].copy():
+                                     self._start_task(single_entry=entry))
                 menu.add_command(label="⇄ 切新旧", command=self._queue_toggle_new_chat)
                 if sel_idx is not None:
                     repeat_menu = self._make_menu()
@@ -2328,9 +2342,16 @@ class CodexClientApp:
     def _set_phase_pill(self, short_text: str, bg: str = PALETTE["input_bg"], fg: str = PALETTE["muted"]) -> None:
         self.lbl_phase_pill.configure(text=short_text, bg=bg, fg=fg)
 
-    def _on_account_double_click(self, _event: tk.Event) -> None:
-        self.btn_refresh.trigger_feedback()
-        self._on_refresh_now_click()
+    def _on_account_double_click(self, event: tk.Event) -> str:
+        row = self.tree_accounts.identify_row(event.y)
+        info = self._row_account_map.get(row)
+        self._acc_drag_idx = None
+        if (info and not self._acc_drag_moved and self.tree_accounts.identify_region(event.x, event.y) == "cell"
+                and info[0] == self._acc_press_id):
+            self.tree_accounts.selection_set(row)
+            self._switch_default_account_async(*info)
+        self._acc_press_id = None
+        return "break"
 
     def _get_selected_account_index(self) -> Optional[int]:
         sel = self.tree_accounts.selection()
@@ -2361,6 +2382,7 @@ class CodexClientApp:
 
     def _on_account_drag_start(self, event: tk.Event) -> None:
         row_id = self.tree_accounts.identify_row(event.y)
+        self._acc_press_id = self._row_account_map.get(row_id, (None, ""))[0]
         self._acc_drag_moved = False
         self._acc_drag_start_y = event.y
         if row_id and row_id.startswith("acc_"):
@@ -2434,11 +2456,12 @@ class CodexClientApp:
             aid = info[0] if info else ""
             em = info[1] if info else ""
             active_iso = self.multi_mgr.get_active_instance_account_ids()
-            if aid and self.var_account_backend.get() == "native" and not self.is_running:
+            if aid and self.var_account_backend.get() == "native" and not (self.is_running or self.is_busy_op or self._updating):
                 if aid in active_iso:
                     menu.add_command(label="⏹ 关多开", command=lambda a=aid, e=em: self._close_isolated_instance_async(a, e))
                 elif aid != self.account_mgr.get_bound_account_id():
                     menu.add_command(label="⚡ 多开窗", command=lambda a=aid, e=em: self._launch_isolated_instance_async(a, e))
+            if aid and not (self.is_running or self.is_busy_op or self._updating):
                 menu.add_command(label="🔄 设默认", command=lambda a=aid, e=em: self._switch_default_account_async(a, e))
                 menu.add_separator()
             if len(self._visible_account_ids) > 1:
@@ -2550,30 +2573,29 @@ class CodexClientApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _switch_default_account_async(self, account_id: str, email: str) -> None:
-        bound_id = self.account_mgr.get_bound_account_id()
-        if bound_id == account_id:
-            self._append_log("INFO", "目标账号已是默认账号，无需切换或重启。")
+        if self.is_running or self.is_busy_op or self._updating or (self.worker_thread and self.worker_thread.is_alive()):
+            self._append_log("WARN", "正在监测或处理其他操作，未切号。请先停止监测或等待操作结束。")
             return
-        work_st = get_codex_work_status("", "", codex_dir=self.account_mgr.default_codex_home, scope="any")
-        if work_st.is_working:
-            messagebox.showwarning(
-                "暂不能切换默认账号",
-                f"默认实例：{work_st.describe()}。\n切号会重启整个默认实例，已取消本次切换。",
-                parent=self.root,
-            )
+        account = next((a for a in self._last_accounts if a.account_id == account_id), None)
+        if not account or account_id in self._hidden_account_ids or account.is_subscription_invalid:
+            self._append_log("WARN", "目标账号已隐藏、失效或列表已变化，请刷新。")
             return
-        self._append_log("INFO", f"[{datetime.now().strftime('%H:%M:%S')}] 正在将默认 Codex 账号切换至 {email}...")
+        backend = self.var_account_backend.get()
+        relay_dir = self.var_relayshift_dir.get()
+        self.is_busy_op = True
+        self._set_running_ui(False)
+        self._append_log("INFO", f"正在核验默认实例，准备切换至 {email}。")
 
         def _worker() -> None:
             try:
-                if not self.multi_mgr.bind_default_for_switch(self.account_mgr, account_id, bound_id):
-                    return
-                runner = CodexAutomationRunner(log_file=LOG_PATH)
-                runner._restart_codex_desktop("", "", multi_mgr=self.multi_mgr)
-                self.events.put(("log", ("SUCCESS", f"[{datetime.now().strftime('%H:%M:%S')}] 已切换默认账号至 {email} 并重启默认 Codex。")))
-                self.events.put(("refresh_accounts_trigger", False))
+                runner = CodexAutomationRunner(log_file=LOG_PATH, log_cb=lambda lvl, msg: self.events.put(("log", (lvl, msg))))
+                changed = runner.switch_default_account(self.account_mgr, self.multi_mgr, account_id, backend, relay_dir)
+                note = f"已切换默认账号至 {email}。" if changed else "已是默认账号，未重复启动。"
+                self.events.put(("log", ("SUCCESS", note)))
             except Exception as exc:
-                self.events.put(("log", ("ERROR", f"[{datetime.now().strftime('%H:%M:%S')}] 切换默认账号失败: {exc}")))
+                self.events.put(("log", ("WARN", "切号未完成：" + redact_secrets(str(exc)))))
+            finally:
+                self.events.put(("account_switch_done", None))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2813,8 +2835,11 @@ class CodexClientApp:
         else:
             self.btn_toggle_run.set_state(text="开始", icon="▶", kind="primary", enabled=not self.is_busy_op, active_glow=False)
 
-    def _start_task(self) -> None:
+    def _start_task(self, *, single_entry: Optional[dict] = None) -> None:
         if self.is_running or self.is_busy_op or self._updating:
+            return
+        if single_entry is not None and (not self._prompt_queue or self._prompt_queue[0] != single_entry):
+            self._append_log("WARN", "队首已变化，取消单条执行。")
             return
         if not self._prompt_queue:
             draft = self._get_editor_text()
@@ -2853,7 +2878,7 @@ class CodexClientApp:
 
         def worker() -> None:
             try:
-                rc = runner.run(cfg)
+                rc = runner.run(cfg, head_once=single_entry is not None)
                 self.events.put(("done", ("finished", rc)))
             except TaskStoppedError:
                 runner.log("任务已由用户手动停止。", "WARN")
@@ -3083,6 +3108,10 @@ class CodexClientApp:
                         self._refresh_accounts_async(refresh_online=False)
                     else:
                         self._append_log("ERROR", f"[{datetime.now().strftime('%H:%M:%S')}] OAuth 登录失败：{res_obj}")
+                elif kind == "account_switch_done":
+                    self.is_busy_op = False
+                    self._set_running_ui(False)
+                    self._refresh_accounts_async(refresh_online=False)
                 elif kind == "refresh_table_only":
                     self._update_accounts_table(self._last_accounts)
                 elif kind == "refresh_accounts_trigger":

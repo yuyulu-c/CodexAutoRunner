@@ -659,6 +659,53 @@ def _event_time(value: str) -> float:
         return 0.0
 
 
+def rollout_confirms_prompt(current: CodexWorkStatus, previous: CodexWorkStatus,
+                            sent_at: float, expected: str) -> bool:
+    """Require a new turn and its user input, not just a stop icon or task_started."""
+    if not current.rollout_path or not expected.strip() or current.file_mtime < sent_at - 1:
+        return False
+    same = current.thread_id == previous.thread_id
+    offset = previous.file_size if same else 0
+    started = matched = False
+    try:
+        with Path(current.rollout_path).open("rb") as stream:
+            # Bound reads even if a large pre-existing transcript was reindexed.
+            start = max(offset, current.file_size - 8 * 1024 * 1024)
+            stream.seek(start)
+            if start > offset:
+                stream.readline()
+            for line in stream:
+                if b'"event_msg"' not in line and b'"response_item"' not in line:
+                    continue
+                record = json.loads(line)
+                if _event_time(str(record.get("timestamp", ""))) < sent_at - 1:
+                    continue
+                payload = record.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                kind, typ = record.get("type"), payload.get("type")
+                if kind == "event_msg" and typ == "task_started":
+                    started, matched = True, False
+                    continue
+                if not started:
+                    continue
+                if kind == "event_msg" and typ == "user_message":
+                    text = payload.get("message")
+                elif kind == "response_item" and typ == "message" and payload.get("role") == "user":
+                    text = "".join(part["text"] for part in payload.get("content", [])
+                                   if isinstance(part, dict) and part.get("type") == "input_text")
+                    if text.startswith("<environment_context>") and text.rstrip().endswith("</environment_context>"):
+                        continue
+                else:
+                    continue
+                if not isinstance(text, str) or text.strip().replace("\r\n", "\n") != expected.strip().replace("\r\n", "\n"):
+                    return False
+                matched = True
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return False
+    return matched
+
+
 def _strip_win_extended_prefix(path_str: str) -> str:
     if path_str.startswith("\\\\?\\"):
         return path_str[4:]
@@ -1427,6 +1474,9 @@ def parse_codex_sidebar_and_header(
     known_keys = {project_key(n) for n in known_project_names or []}
     if diagnostics is not None:
         diagnostics.update(lines=len(sb_lines), width=sidebar_w, divider=divider,
+                           chatgpt=any(30 <= ln.cy <= 156 and ln.x1 < 125 and
+                                       re.fullmatch(r"chatgpt[v∨⌄▾▼﹀]?", re.sub(r"\s+", "", ln.clean_text.casefold()))
+                                       for ln in sb_lines),
                            section=projects_header_y is not None or pinned_y is not None,
                            known=any(project_key(ln.clean_text) in known_keys for ln in sb_lines))
     if pinned_only:
@@ -1508,7 +1558,11 @@ def parse_codex_sidebar_and_header(
         matches_known_db = _is_known_project(row.raw_text)
 
         # 若侧边栏已向下滚动，第一条可见行可能是上一个项目的子会话而非项目名；有本地项目库时优先以项目库和缩进判断
-        if idx == 0 and projects_header_y is None and known_norm_set and not (matches_known_db or has_icon_prefix or is_left_aligned):
+        if accessible_lines is not None and known_keys:
+            # UIA rows were filtered to exact project and conversation names.
+            # Button bounds often have identical indentation for both.
+            is_project = project_key(row.clean_text) in known_keys
+        elif idx == 0 and projects_header_y is None and known_norm_set and not (matches_known_db or has_icon_prefix or is_left_aligned):
             is_project = False
         else:
             is_project = matches_known_db or (idx == 0) or has_icon_prefix or is_left_aligned or has_section_gap
