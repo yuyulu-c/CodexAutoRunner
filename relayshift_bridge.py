@@ -1316,20 +1316,66 @@ def detect_sidebar_right_x(window_shot: Image.Image) -> Optional[int]:
     if w < 420 or h < 250:
         return None
     pixels = np.asarray(window_shot.convert("L"))[int(h * 0.15):int(h * 0.80):3]
+    # A full-height separator survives scrolling. A large code block can dominate
+    # the main pane's median colour, but its edge doesn't span the window.
+    low, high = max(140, int(w * 0.06)), min(int(w * 0.45), 700)
+    edges = np.diff(pixels[:, low-1:high+1].astype(np.int16), axis=1)
+    continuous = np.maximum((edges >= 3).mean(axis=0), (edges <= -3).mean(axis=0))
+    strong = np.flatnonzero(continuous >= 0.90)
+    if strong.size and strong[-1] - strong[0] <= 3:
+        return low + int(strong[-1])
     medians = np.median(pixels, axis=0)
     background = np.median(medians[int(w * 0.50):int(w * 0.85)])
     differs = np.abs(medians - background) > 2.5
-    for x in range(min(int(w * 0.45), 700), max(140, int(w * 0.06)), -1):
+    for x in range(high, low, -1):
         if differs[x] and not differs[x+2:x+18].any() and differs[x-70:x-10].mean() >= 0.7:
             return x + 1
     return None
 
 
+def _header_text(crop: Image.Image, line: OcrLine) -> str:
+    """Windows OCR sometimes reads the dropdown chevron as a trailing 'v'."""
+    text = line.clean_text
+    height = line.y2 - line.y1
+    if height < 10 or not text.endswith(("v", "V", "ｖ", "Ｖ")):
+        return text
+    tile = crop.crop((max(line.x1, line.x2 - 3 * height), line.y1, line.x2, line.y2))
+    gray = np.asarray(tile.convert("L"), dtype=np.int16)
+    ink = np.abs(gray - np.median(gray)) > 65
+    cols = np.flatnonzero(ink.any(axis=0))
+    gaps = np.flatnonzero(np.diff(cols) >= max(5, height * 0.45))
+    if not gaps.size:
+        return text
+    glyph = ink[:, cols[gaps[-1]+1]:cols[-1]+1]
+    rows = np.flatnonzero(glyph.any(axis=1))
+    width = glyph.shape[1]
+    # Only a detached, shallow, vertically centred down-chevron. Never strip
+    # an ordinary letter from a title or globally relax title matching.
+    if (0.32 * height <= width <= 0.86 * height
+            and 3 <= len(rows) <= 0.46 * height
+            and rows[0] >= height * 0.18 and rows[-1] <= height * 0.82):
+        ys = glyph.argmax(axis=0)
+        if (glyph.any(axis=0).all() and ys[width//2] >= max(ys[0], ys[-1]) + 2
+                and abs(int(ys[0]) - int(ys[-1])) <= 2):
+            return text[:-1].rstrip()
+    return text
+
+
 def read_header(window_shot: Image.Image) -> str:
     w, h = window_shot.size
-    left = detect_sidebar_right_x(window_shot) or int(w * 0.20)
-    crop = window_shot.crop((left, 0, int(w * 0.86), max(96, int(h * 0.095))))
-    return " ".join(ln.clean_text for ln in run_windows_ocr(crop) if ln.y1 > int(h * 0.03) and ln.clean_text).strip()
+    divider = detect_sidebar_right_x(window_shot)
+    left = divider or int(w * 0.20)
+    crop = window_shot.crop((left, 0, int(w * 0.86), max(116, int(h * 0.095))))
+    lines = [ln for ln in run_windows_ocr(crop)
+             if min(44, max(24, int(h * 0.03))) < ln.y1 and ln.clean_text]
+    if not lines:
+        return ""
+    first = lines[0]
+    if divider and first.x1 > max(72, 4 * (first.y2 - first.y1)):
+        return ""  # Only body text, not the left-aligned conversation title.
+    row = sorted((ln for ln in lines if abs(ln.cy - first.cy) <= (first.y2-first.y1) // 2),
+                 key=lambda ln: ln.x1)
+    return " ".join(_header_text(crop, ln) for ln in row).strip()
 
 
 def parse_codex_sidebar_and_header(

@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.3"
 DEFAULT_GITHUB_REPO = "yuyulu-c/CodexAutoRunner"
 PRESERVE_USER_FILES = {"config.json", "accounts_store.json", "run.log", "codex_inspect_debug.png"}
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)

@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 import urllib.parse
 import zipfile
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 import codex_account_manager as am
 import codex_core as core
@@ -735,6 +735,110 @@ class SchedulingTests(Sandbox):
         self.assertFalse(bridge.matches_unique_title(name.replace("XXX","ZZ"),name,[name]))
         self.assertFalse(bridge.matches_unique_title("123",name,[name]))
 
+    def test_header_dropdown_not_a_literal_v(self):
+        title = "检查窗口标题与输入区域"
+        for background, ink in [(24,255),(245,0)]:
+            for icon in (True, False):
+                shot = Image.new("L",(1999,1357),background)
+                draw = ImageDraw.Draw(shot)
+                draw.rectangle((0,0,388,1356),fill=background-5)
+                for x in range(420,630,20):
+                    draw.rectangle((x,79,x+14,95),outline=ink,width=2)
+                if icon:
+                    draw.line([(649,85),(654,90),(658,85)],fill=ink,width=1)
+                else:
+                    draw.line([(647,82),(652,96),(658,82)],fill=ink,width=2)
+                lines = [bridge.OcrLine(15,16,56,36,"菜单","菜单"),
+                         bridge.OcrLine(31,78,270,97,title+" v",title+" v"),
+                         bridge.OcrLine(141,115,301,128,"正文","正文")]
+                with patch.object(bridge,"run_windows_ocr",return_value=lines):
+                    result = bridge.read_header(shot)
+                self.assertEqual(bridge.matches_unique_title(result,title,[title]),icon)
+                self.assertEqual(bridge.matches_unique_title(result,title+"v",[title+"v"]),not icon)
+                self.assertFalse(bridge.matches_unique_title(result,title,[title,title+"v"]))
+
+    def test_divider_not_code_block_or_body(self):
+        shot = Image.new("L",(2000,1349),24)
+        shot.paste(28,(0,0,389,1349))
+        shot.paste(38,(389,55,390,1349))
+        shot.paste(42,(666,350,1800,1090))
+        self.assertEqual(bridge.detect_sidebar_right_x(shot),390)
+        body = bridge.OcrLine(260,108,450,124,"Title","Title")
+        with patch.object(bridge,"run_windows_ocr",return_value=[body]):
+            self.assertEqual(bridge.read_header(shot),"")
+
+    def test_late_header_recovers_without_second_click(self):
+        local = bridge.LocalCodexProject("p","A",0,threads=[bridge.LocalCodexThread("t","Title")])
+        row = bridge.SidebarProject("A",(0,0,1,1),(0,0),[bridge.SidebarThread("Title",(0,0,1,1),(100,500))])
+        self.runner._dispatch_guard = lambda: True
+        with patch.object(core,"pyautogui") as ui, patch.object(core,"focus_window",return_value=True) as focus, \
+                patch.object(self.runner,"_foreground",return_value=True), patch.object(self.runner,"_sleep"), \
+                patch.object(core,"load_codex_local_projects",return_value=[local]), \
+                patch.object(self.runner,"_locate_project_in_sidebar",return_value=(row,local,"",[])) as locate, \
+                patch.object(core,"get_rect_tuple",return_value=(0,0,1600,900)), \
+                patch.object(core,"locate_composer_visually",return_value=(None,Mock())), \
+                patch.object(core,"read_header",side_effect=["Wrong","Title","Title"]):
+            self.assertEqual(self.runner._prepare_destination(Mock(),"A","Title",self.home,False,lambda:"","t"),"")
+            locate.assert_called_once()
+            focus.assert_called_once()
+            ui.click.assert_called_once_with(100,500)
+            local.threads[0].thread_id = "replaced"
+            self.assertFalse(self.runner._verify_destination(Mock(),"A"))
+            self.assertIn("ID",self.runner._target_issue)
+
+    def test_preflight_never_recovers_by_changing_target_or_recreating_chat(self):
+        self.runner._dispatch_guard = lambda: True
+        with patch.object(self.runner,"_foreground",return_value=True), patch.object(self.runner,"_sleep"), \
+                patch.object(core,"focus_window",return_value=True) as focus, \
+                patch.object(self.runner,"_create_new_chat_in_project",return_value=False) as create, \
+                patch.object(self.runner,"_verify_destination",return_value=True) as verify, \
+                patch.object(self.runner,"_select_project_in_codex",return_value=False) as select:
+            for reason in ("账号不一致","队列已变化","窗口进程不匹配"):
+                issues = Mock(side_effect=["","",reason])
+                self.assertEqual(self.runner._prepare_destination(Mock(),"A","",self.home,False,issues),reason)
+            self.assertEqual(select.call_count,3)
+            focus.assert_not_called()
+            self.assertEqual(self.runner._prepare_destination(Mock(),"A","",self.home,True,lambda:""),"")
+            create.assert_called_once()
+            verify.assert_called_once()
+
+    def test_new_chat_recheck_rejects_duplicate_projects_despite_heading(self):
+        locals_ = [bridge.LocalCodexProject(k,"A",0) for k in ("p","q")]
+        with patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
+                patch.object(core,"get_rect_tuple",return_value=(0,0,1600,900)), \
+                patch.object(core,"focus_window",return_value=True), \
+                patch.object(core,"locate_composer_visually",return_value=(None,Mock())), \
+                patch.object(core,"verify_new_chat_project_via_ocr",return_value=(True,"")) as heading, \
+                patch.object(core,"load_codex_local_projects",return_value=locals_) as load, \
+                patch.object(core,"pyautogui") as ui:
+            self.runner._dispatch_guard = lambda: True
+            reason = self.runner._prepare_destination(Mock(),"A","",self.home,True,lambda:"")
+            self.assertIn("不唯一",reason)
+            load.assert_called_with(self.home)
+            heading.assert_not_called()
+            self.assertFalse(ui.mock_calls)
+
+    def test_missing_composer_rescan_once_and_no_resend_on_uncertainty(self):
+        self.runner._dispatch_guard = lambda: True
+        empty = core.CodexUIState((0,0,1600,900),0,None,None,None,None,None,None,None,None,None,None,False)
+        ready = core.replace(empty,input_rect=(400,710,1300,810))
+        with patch.object(core,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)), \
+                patch.object(core,"focus_window",return_value=True), patch.object(self.runner,"_sleep"), \
+                patch.object(self.runner,"_foreground",return_value=True), \
+                patch.object(self.runner,"_verify_destination",return_value=True), \
+                patch.object(core,"scan_codex_ui",side_effect=[empty,ready]) as scan, \
+                patch.object(core,"read_input_text_via_clipboard",side_effect=["","test"]), \
+                patch.object(core,"paste_text_into_focused_input") as paste, \
+                patch.object(self.runner,"_wait_rollout_started",return_value=False), \
+                patch.object(core,"pyautogui") as ui:
+            result = self.runner._send_instruction_once(Mock(),"test",False,core.RunConfig(target_project="A"),
+                                                        Mock(),"step",False)
+            self.assertEqual(result.status,"uncertain")
+            self.assertEqual(scan.call_count,2)
+            ui.click.assert_called_once()
+            paste.assert_called_once()
+            ui.press.assert_called_once_with("enter")
+
     def test_bottom_return_to_top_then_down(self):
         local = bridge.LocalCodexProject("p","A",0)
         wr = (0,0,1600,1000)
@@ -801,6 +905,7 @@ class SchedulingTests(Sandbox):
             ui.scroll.assert_called_once_with(-120)
 
     def test_pinned_and_side_threads(self):
+        self.runner._dispatch_guard = lambda: True
         self.home.mkdir()
         db = sqlite3.connect(self.home / "state_5.sqlite")
         db.executescript("""
@@ -937,6 +1042,7 @@ class SchedulingTests(Sandbox):
                 patch.object(core, "get_codex_work_status", return_value=bridge.CodexWorkStatus(False)), \
                 patch.object(self.runner, "_ensure_codex_open", return_value=(Mock(ProcessId=123), "", "")), \
                 patch.object(self.runner, "_foreground", return_value=True), \
+                patch.object(core,"focus_window",return_value=True),patch.object(self.runner,"_sleep"), \
                 patch.object(self.runner, "_wait_for_unlock", return_value=True), \
                 patch.object(self.runner, "_select_project_in_codex", return_value=False) as select, \
                 patch.object(self.runner, "_send_instruction_once") as send, \
@@ -947,10 +1053,48 @@ class SchedulingTests(Sandbox):
             am_cls.return_value.map_legacy_ids.return_value = []
             with self.assertRaises(core.TaskStoppedError):
                 self.runner.run(cfg)
-            select.assert_called_once()
+            self.assertEqual(select.call_count,2)
+            self.assertTrue(select.call_args.kwargs["prefer_controls"])
             send.assert_not_called()
             self.assertFalse(ui.mock_calls)
             self.assertEqual(len(self.runner.get_prompt_queue()),1)
+
+    def test_bound_account_reselects_once_but_never_follows_changed_login(self):
+        item = core.QueueItem(text="instruction",project="A",thread="Title",target_account_id="a")
+        cfg = core.RunConfig(prompt_queue=[item],account_backend="native",multi_account_parallel=False)
+        local = bridge.LocalCodexProject("p","A",0,threads=[bridge.LocalCodexThread("t","Title")])
+        with patch.object(core.Path,"home",return_value=self.root),patch.object(core,"NativeAccountManager") as am, \
+                patch.object(core,"CodexMultiInstanceManager") as mm,patch.object(core.auto,"UIAutomationInitializerInThread"), \
+                patch.object(core,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)), \
+                patch.object(core,"load_codex_local_projects",return_value=[local]), \
+                patch.object(self.runner,"_ensure_codex_open",return_value=(Mock(ProcessId=123),"","")) as launch, \
+                patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
+                patch.object(self.runner,"_wait_for_unlock",return_value=True),patch.object(core,"focus_window",return_value=True), \
+                patch.object(self.runner,"_select_project_in_codex",side_effect=[False,True]) as select, \
+                patch.object(self.runner,"_send_instruction_once",return_value=core.SendOutcome("confirmed","")) as send, \
+                patch.object(self.runner,"_wait_until",side_effect=core.TaskStoppedError), \
+                patch.object(core,"pyautogui") as ui,patch.object(core,"KeepAwake"):
+            mm.return_value.find_running_instance_pids.return_value = {123}
+            mm.return_value.get_default_instance.return_value = mi.CodexInstanceHandle("a","a",self.home,self.home,True)
+            am.return_value.default_codex_home = self.home
+            am.return_value.map_legacy_ids.return_value = []
+            am.return_value.list_accounts.return_value = ([self.a],"a")
+            am.return_value.get_bound_account_id.side_effect = lambda home=None: "b" if home else "a"
+            with self.assertRaises(core.TaskStoppedError):
+                self.runner.run(cfg)
+            select.assert_not_called()
+            send.assert_not_called()
+            self.assertEqual(self.runner._peek_head_item(),item)
+            launch.reset_mock()
+            am.return_value.get_bound_account_id.side_effect = None
+            am.return_value.get_bound_account_id.return_value = "a"
+            self.assertEqual(self.runner.run(cfg),0)
+            launch.assert_called_once()
+            self.assertEqual([c.kwargs["expected_id"] for c in select.call_args_list],["t","t"])
+            self.assertTrue(select.call_args.kwargs["prefer_controls"])
+            send.assert_called_once()
+            self.assertEqual(self.runner.get_prompt_queue(),[])
+            self.assertFalse(ui.mock_calls)
 
     def test_window_conflict_uses_short_wait_not_network_backoff(self):
         cfg = core.RunConfig(prompt_queue=[core.QueueItem(text="test",project="A")],use_relayshift=False,
@@ -971,6 +1115,7 @@ class SchedulingTests(Sandbox):
             send.assert_not_called()
 
     def test_select_title_not_found_duplicate_or_wrong_header(self):
+        self.runner._dispatch_guard = lambda: True
         proj = bridge.SidebarProject("A", (0,0,1,1), (0,0), [bridge.SidebarThread("Title",(0,0,1,1),(0,0))])
         local = bridge.LocalCodexProject("1","A",0,threads=[bridge.LocalCodexThread("t","Title")])
         with patch.object(self.runner, "_locate_project_in_sidebar", return_value=(proj,local,"Title",[])), \

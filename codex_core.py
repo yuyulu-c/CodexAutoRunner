@@ -1694,7 +1694,8 @@ class CodexAutomationRunner:
         self._hidden_ids: Optional[set[str]] = None
         self._selected_title = ""
         self._thread_id = ""
-        self._title_candidates: list[str] = []
+        self._selected_home: Optional[Path] = None
+        self._target_issue = ""
         self._dispatch_guard: Callable[[], bool] = lambda: False
         self._last_default_launch = float("-inf")
         self._reactivated_root = None
@@ -2194,6 +2195,7 @@ class CodexAutomationRunner:
         codex_home: Optional[Path] = None,
         pinned_title: str = "",
         wanted_title: str = "",
+        prefer_controls: bool = False,
     ) -> tuple[Optional[SidebarProject], Optional[LocalCodexProject], str, list[SidebarProject]]:
         """
         在 Codex 左侧边栏定位目标项目，按可见行和实际滚动情况双向查找。
@@ -2239,16 +2241,17 @@ class CodexAutomationRunner:
                     shot, wr[0], wr[1], known_project_names=known_names,
                     sidebar_only=True, pinned_only=bool(pinned_title), diagnostics=info)
                 has_known = info.get("known") or any(project_key(p.name) in known_keys for p in projects)
-                if not has_known or wanted_title:
+                if not has_known or wanted_title or prefer_controls:
                     controls = self._sidebar_controls(win, wr, info.get("width", int(shot.width*0.22)), known_names, titles)
                     if controls:
                         accessible_info = {}
                         _, accessible = parse_codex_sidebar_and_header(
                             shot, wr[0], wr[1], known_project_names=known_names, sidebar_only=True,
                             pinned_only=bool(pinned_title), accessible_lines=controls, diagnostics=accessible_info)
-                        if any(project_key(p.name) == project_key(proj_kw) and
-                               (not wanted_title or any(matches_unique_title(t.title, wanted_title, titles)
-                                                        for t in p.threads)) for p in accessible):
+                        desired = pinned_title or wanted_title
+                        if any((p.name == "__pinned__" if pinned_title else project_key(p.name) == project_key(proj_kw))
+                               and (not desired or any(matches_unique_title(t.title, desired, titles)
+                                                       for t in p.threads)) for p in accessible):
                             projects = accessible
                             self.log("侧栏 OCR 未命中，改用窗口内可见的辅助功能控件。", "INFO")
                         has_known = has_known or accessible_info["known"] or accessible_info["section"]
@@ -2418,23 +2421,31 @@ class CodexAutomationRunner:
             click_x = wr[0] + icon_rel_x
             click_y = proj.center[1]
             self.log(f"悬停项目 {proj.name!r}，点击该行右侧「新建聊天」图标 @ ({click_x}, {click_y})", "INFO")
-            if not self._foreground(win) or get_rect_tuple(win) != wr:
+            if not self._dispatch_guard() or get_rect_tuple(win) != wr:
                 raise RuntimeError("新建对话前窗口已变化")
             pyautogui.click(click_x, click_y)
             self._sleep(1.0)
             return click_x, click_y
 
         if matched_proj is not None:
+            hover_diff_click_compose(matched_proj)
             for attempt in range(2):
-                hover_diff_click_compose(matched_proj)
+                if not self._dispatch_guard():
+                    return False
                 _, verify_shot = locate_composer_visually(wr)
                 if verify_shot is not None:
-                    ok_new, preview = verify_new_chat_project_via_ocr(verify_shot, proj_kw)
+                    ok_new, _ = verify_new_chat_project_via_ocr(verify_shot, proj_kw)
                     if ok_new:
                         self.log(f"已确认在项目 {matched_proj.name!r} 中创建全新空白对话！", "SUCCESS")
                         return True
-                    self.log(f"第 {attempt + 1} 次点击后未确认项目新对话页。", "WARN")
+                if attempt == 0:
+                    self.log("新对话页未就绪，重新读取项目标题，不重复新建。", "INFO")
+                    self._sleep(0.6)
         self.log(f"无法确认项目 {proj_kw!r} 的新对话，禁止发送。", "WARN")
+        return False
+
+    def _target_failed(self, reason: str) -> bool:
+        self._target_issue = reason
         return False
 
     def _select_project_in_codex(
@@ -2444,47 +2455,53 @@ class CodexAutomationRunner:
         thread_keyword: str = "",
         max_scroll_pages: int = 72,
         codex_home: Optional[Path] = None,
+        expected_id: str = "",
+        prefer_controls: bool = False,
     ) -> bool:
         self._selected_title = self._thread_id = ""
         all_projects = load_codex_local_projects(codex_home)
         thread = continuation_thread(all_projects, target_project, thread_keyword)
         if thread is None:
-            self.log("当前实例没有唯一匹配的主会话，请检查项目、归档或侧边对话；续旧不会自动新建。", "WARN")
-            return False
+            return self._target_failed("项目或主会话未唯一匹配，请检查归档、侧边对话或关键词")
+        if expected_id and thread.thread_id != expected_id:
+            return self._target_failed("目标会话 ID 已变化，取消本轮定位")
         title = thread.title
-        self._title_candidates = [t.title for p in all_projects for t in p.threads]
-        if not matches_unique_title(title, title, self._title_candidates):
-            self.log("会话标题不唯一，无法核实项目归属。请重命名后重试。", "WARN")
-            return False
+        titles = [t.title for p in all_projects for t in p.threads]
+        if not matches_unique_title(title, title, titles):
+            return self._target_failed("会话标题不唯一，无法核实项目归属")
         pinned = title if thread.is_pinned else ""
         proj, local, _, _ = self._locate_project_in_sidebar(
-            win, target_project, max_scroll_pages, codex_home, pinned_title=pinned)
+            win, target_project, max_scroll_pages, codex_home, pinned_title=pinned, prefer_controls=prefer_controls)
         if not proj and pinned:
-            proj, local, _, _ = self._locate_project_in_sidebar(win, target_project, max_scroll_pages, codex_home)
+            proj, local, _, _ = self._locate_project_in_sidebar(
+                win, target_project, max_scroll_pages, codex_home, prefer_controls=prefer_controls)
         if proj is None or local is None:
-            self.log(f"未能定位项目 {target_project!r} 或置顶会话，禁止在当前会话发送。", "WARN")
-            return False
+            return self._target_failed("侧栏未定位到目标项目或置顶会话")
         if not proj.threads:
-            if not self._foreground(win):
-                return False
+            if not self._dispatch_guard():
+                return self._target_failed("展开项目前窗口或任务归属变化")
             pyautogui.click(*proj.center)
             self._sleep(1.0)
-            proj, _, _, _ = self._locate_project_in_sidebar(win, target_project, max_scroll_pages, codex_home)
+            proj, _, _, _ = self._locate_project_in_sidebar(
+                win, target_project, max_scroll_pages, codex_home, prefer_controls=True)
             if not proj:
-                return False
-        hits = [t for t in proj.threads if matches_unique_title(t.title, title, self._title_candidates)]
+                return self._target_failed("展开项目后未找到项目行")
+        hits = [t for t in proj.threads if matches_unique_title(t.title, title, titles)]
         if not hits and proj.name != "__pinned__":
             proj, _, _, _ = self._locate_project_in_sidebar(
                 win, target_project, min(max_scroll_pages, 6), codex_home, wanted_title=title)
             if not proj:
-                return False
-            hits = [t for t in proj.threads if matches_unique_title(t.title, title, self._title_candidates)]
-        if len(hits) != 1 or not self._foreground(win):
-            return False
+                return self._target_failed("侧栏项目已定位，但未找到目标会话行")
+            hits = [t for t in proj.threads if matches_unique_title(t.title, title, titles)]
+        if len(hits) != 1:
+            return self._target_failed("目标会话行未唯一匹配")
+        if not self._dispatch_guard():
+            return self._target_failed("点击会话前窗口或任务归属变化")
         pyautogui.click(*hits[0].center)
-        self._sleep(1.5)
+        self._sleep(0.8)
         self._selected_title = title
         self._thread_id = thread.thread_id
+        self._selected_home = codex_home
         return self._verify_destination(win, target_project)
 
     @staticmethod
@@ -2494,16 +2511,82 @@ class CodexAutomationRunner:
 
     def _verify_destination(self, win: auto.Control, project: str) -> bool:
         if not project or not self._foreground(win):
-            return False
+            return self._target_failed("目标窗口不在前台或缺少项目")
         wr = get_rect_tuple(win)
         _, shot = locate_composer_visually(wr)
         if shot is None:
-            return False
+            return self._target_failed("未能获取目标窗口画面")
         if self._selected_title:
-            valid = matches_unique_title(read_header(shot), self._selected_title, self._title_candidates)
+            try:
+                header = read_header(shot)
+            except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError):
+                return self._target_failed("顶部标题 OCR 读取失败")
+            if not header:
+                return self._target_failed("未识别到顶部会话标题")
+            projects = load_codex_local_projects(self._selected_home)
+            thread = continuation_thread(projects, project, self._selected_title)
+            if not thread or thread.thread_id != self._thread_id or thread.title != self._selected_title:
+                return self._target_failed("本地项目与会话 ID 未匹配")
+            titles = [t.title for p in projects for t in p.threads]
+            if not matches_unique_title(header, self._selected_title, titles):
+                return self._target_failed("顶部标题与目标会话不匹配或不唯一")
         else:
+            projects = load_codex_local_projects(self._selected_home)
+            if sum(project_key(p.name) == project_key(project) for p in projects) != 1:
+                return self._target_failed("新对话项目不存在或不唯一")
             valid, _ = verify_new_chat_project_via_ocr(shot, project)
-        return valid and self._foreground(win)
+            if not valid:
+                return self._target_failed("新对话页未显示正确的项目名")
+        if not self._foreground(win) or get_rect_tuple(win) != wr:
+            return self._target_failed("确认标题时窗口焦点或位置发生变化")
+        self._target_issue = ""
+        return True
+
+    def _prepare_destination(self, win, project: str, keyword: str, home: Path, new_chat: bool,
+                             binding_issue: Callable[[], str], expected_id: str = "") -> str:
+        """Recover navigation only. Never put paste, submit or launch inside this retry."""
+        self._selected_title = self._thread_id = self._target_issue = ""
+        self._selected_home = home
+        for attempt in range(2):
+            if attempt:
+                self._sleep(0.5, break_on_queue_change=True)
+            issue = binding_issue()
+            if issue:
+                return issue
+            self._target_issue = ""
+            ready = False
+            if (attempt or not self._foreground(win)) and not focus_window(win):
+                self._target_issue = "无法激活已绑定窗口"
+            elif not self._foreground(win):
+                self._target_issue = "定位前目标窗口不在前台"
+            elif new_chat:
+                if not self._dispatch_guard():
+                    return binding_issue() or "新对话窗口不在前台"
+                if not attempt:
+                    ready = self._create_new_chat_in_project(win, project, codex_home=home)
+                else:
+                    ready = self._verify_destination(win, project)
+            else:
+                if attempt and self._thread_id:
+                    # A slow render doesn't need a second click. Keep the original thread ID.
+                    expected_id = expected_id or self._thread_id
+                    ready = self._verify_destination(win, project)
+                if not ready and self._dispatch_guard():
+                    ready = self._select_project_in_codex(
+                        win, project, keyword, codex_home=home, expected_id=expected_id,
+                        max_scroll_pages=4 if attempt else 72, prefer_controls=bool(attempt))
+            issue = binding_issue()
+            if issue:
+                return issue
+            if ready and self._foreground(win):
+                if attempt:
+                    self.log("已在本轮重新确认目标窗口、项目和会话，继续发送。", "SUCCESS")
+                return ""
+            reason = self._target_issue or ("新对话项目未确认" if new_chat else "目标会话未确认")
+            if not attempt:
+                action = "复核新对话项目" if new_chat else "复核标题，必要时用侧栏控件重新定位"
+                self.log(f"{reason}，立即恢复焦点并{action}。", "INFO")
+        return reason
 
     def _focus_input_box(
         self,
@@ -2577,10 +2660,12 @@ class CodexAutomationRunner:
           - click: 仅点击 1 次安全发送按钮
         提交后耐心等待最多 12 秒检查本地 rollout 与输入框状态。
         """
-        if (not self._verify_destination(win, cfg.target_project)
-                or get_codex_work_status(cfg.target_project, "", scope="project").is_working
-                or not self._dispatch_guard()):
-            return SendOutcome("target_mismatch", "提交前目标、账号、工作态或队列变化")
+        if not self._verify_destination(win, cfg.target_project):
+            return SendOutcome("target_mismatch", self._target_issue or "提交前会话未确认")
+        if get_codex_work_status(cfg.target_project, "", scope="project").is_working:
+            return SendOutcome("already_working", "提交前项目已开始工作")
+        if not self._dispatch_guard():
+            return SendOutcome("target_mismatch", "提交前窗口、账号或队列变化")
         t0 = time.time()
         self._submission_pending = True
         if send_key == "ctrl+enter":
@@ -2648,45 +2733,53 @@ class CodexAutomationRunner:
 
         # 2) 置顶并扫描 UI（同时检查额度横幅与网络重连提示）
         pre_work = get_codex_work_status(cfg.target_project, cfg.target_thread_keyword, codex_dir=codex_home, scope="project")
-        if not focus_window(win) or not self._dispatch_guard() or not self._verify_destination(win, cfg.target_project):
-            return SendOutcome("target_mismatch", "无法确认发送窗口和会话")
-        state = scan_codex_ui(
-            win,
-            retry_for_electron=False,
-            with_visual=True,
-            check_quota_ocr=cfg.wait_quota_banner,
-            check_network_ocr=True,
-        )
-
-        if state.conversation_locked:
-            return SendOutcome("target_mismatch", "会话已在另一个应用中打开，请先在另一窗口关闭该会话")
-
-        if cfg.wait_quota_banner:
-            banner_active = state.quota_banner_text is not None or bool(
-                state.visual and state.visual.quota_banner_visual
+        for attempt in range(2):
+            if attempt:
+                self.log(f"[{step_label}] 输入区尚未就绪，重新扫描已确认的会话窗口。", "INFO")
+                self._sleep(0.5)
+            if not self._dispatch_guard() or not focus_window(win):
+                return SendOutcome("target_mismatch", "输入前窗口、账号或队列变化")
+            if not self._verify_destination(win, cfg.target_project):
+                return SendOutcome("target_mismatch", self._target_issue or "输入前会话未确认")
+            state = scan_codex_ui(
+                win,
+                retry_for_electron=False,
+                with_visual=True,
+                check_quota_ocr=cfg.wait_quota_banner,
+                check_network_ocr=True,
             )
-            if banner_active:
-                ocr_note = (
-                    state.visual.quota_banner_ocr_text
-                    if (state.visual and state.visual.quota_banner_ocr_text)
-                    else (state.quota_banner_text or "额度受限横幅")
+
+            if state.conversation_locked:
+                return SendOutcome("target_mismatch", "会话已在另一个应用中打开，请先在另一窗口关闭该会话")
+
+            if cfg.wait_quota_banner:
+                banner_active = state.quota_banner_text is not None or bool(
+                    state.visual and state.visual.quota_banner_visual
                 )
-                self.log(f"[{step_label}] 检测到「额度已用完」横幅 ({ocr_note})，中止发送并转回账号检测。", "WARN")
-                return SendOutcome("quota_blocked", str(ocr_note))
+                if banner_active:
+                    ocr_note = (
+                        state.visual.quota_banner_ocr_text
+                        if (state.visual and state.visual.quota_banner_ocr_text)
+                        else (state.quota_banner_text or "额度受限横幅")
+                    )
+                    self.log(f"[{step_label}] 检测到「额度已用完」横幅 ({ocr_note})，中止发送并转回账号检测。", "WARN")
+                    return SendOutcome("quota_blocked", str(ocr_note))
 
-        if state.visual and state.visual.network_issue_ocr_text:
-            net_note = state.visual.network_issue_ocr_text
-            self.log(f"[{step_label}] 检测到 Codex 网络断连/重连提示 ({net_note})，禁止强发，进入防卡死退避！", "WARN")
-            return SendOutcome("network_stalled", net_note)
+            if state.visual and state.visual.network_issue_ocr_text:
+                net_note = state.visual.network_issue_ocr_text
+                self.log(f"[{step_label}] 检测到 Codex 网络断连/重连提示 ({net_note})，禁止强发，进入防卡死退避！", "WARN")
+                return SendOutcome("network_stalled", net_note)
 
-        if state.stop_button_detected or (state.visual and state.visual.stop_button_visual):
-            self.log(f"[{step_label}] 界面检测到白色停止按钮 ■（Codex 正在输出/工作中），取消本次发送。", "INFO")
-            return SendOutcome("already_working", "视觉检测到停止按钮")
+            if state.stop_button_detected or (state.visual and state.visual.stop_button_visual):
+                self.log(f"[{step_label}] 界面检测到白色停止按钮 ■（Codex 正在输出/工作中），取消本次发送。", "INFO")
+                return SendOutcome("already_working", "视觉检测到停止按钮")
 
-        # 3) 精准定位输入框（严禁盲点 window-edge-fallback！）
-        if not self._dispatch_guard():
-            return SendOutcome("target_mismatch", "点击前目标窗口已变化")
-        focused = self._focus_input_box(win, state, single_line_bias=single_line_bias)
+            # 3) 精准定位输入框（严禁盲点 window-edge-fallback！）
+            if not self._dispatch_guard():
+                return SendOutcome("target_mismatch", "点击前目标窗口已变化")
+            focused = self._focus_input_box(win, state, single_line_bias=single_line_bias)
+            if focused is not None:
+                break
         if focused is None:
             self.log(
                 f"[{step_label}] 未精准定位到 Codex 输入框（拒绝使用盲点兜底坐标），中止本轮发送并进入退避。",
@@ -2730,8 +2823,10 @@ class CodexAutomationRunner:
                 )
                 return SendOutcome("locate_failed", "焦点疑似不在输入框内")
 
-        if not self._verify_destination(win, cfg.target_project) or not self._dispatch_guard():
-            return SendOutcome("target_mismatch", "粘贴前目标会话或窗口已变化")
+        if not self._verify_destination(win, cfg.target_project):
+            return SendOutcome("target_mismatch", self._target_issue or "粘贴前会话未确认")
+        if not self._dispatch_guard():
+            return SendOutcome("target_mismatch", "粘贴前窗口、账号或队列变化")
         if existing_text and existing_text != prompt_text:
             return SendOutcome("target_mismatch", "输入框已有其他草稿，未覆盖")
         if not existing_text:
@@ -3452,38 +3547,41 @@ class CodexAutomationRunner:
                     if exe_path and not cached_exe:
                         cached_exe = exe_path
 
-                    self._selected_title = self._thread_id = ""
                     home = target_handle.codex_home
-                    def still_targeted():
-                        if self._is_stopped() or self._snapshot_queue_items() != q_items:
-                            return False
+
+                    def roots_for(base):
+                        matches = [p for p in load_codex_local_projects(base) if project_key(p.name) == proj_key]
+                        return {os.path.normcase(os.path.normpath(p)) for p in matches[0].roots} if len(matches) == 1 else set()
+
+                    def binding_issue():
+                        if self._is_stopped():
+                            raise TaskStoppedError()
+                        if self._snapshot_queue_items() != q_items:
+                            return "队列已变更，需要重新调度"
                         if best_usable:
                             if best_usable.account_id in self._hidden_ids:
-                                return False
+                                return "指定账号已隐藏"
                             if backend == "native" and account_mgr.get_bound_account_id(home) != best_usable.account_id:
-                                return False
+                                return "实例绑定账号与调度账号不一致"
                             if backend == "cockpit" and relay.get_codex_status().get("boundAccountId") != best_usable.account_id:
-                                return False
+                                return "Cockpit 返回的绑定账号与调度账号不一致"
                         pids = multi_mgr.find_running_instance_pids(target_handle, for_window=True)
-                        return (int(win.ProcessId) in pids and self._foreground(win)
-                                and not self._is_stopped() and self._snapshot_queue_items() == q_items)
+                        if int(win.ProcessId) not in pids:
+                            return "窗口进程不属于目标实例"
+                        if not target_handle.is_default:
+                            roots = roots_for(home)
+                            if not roots or roots != roots_for(account_mgr.default_codex_home):
+                                return "隔离实例与默认实例的项目目录不一致或不唯一"
+                        if self._is_stopped() or self._snapshot_queue_items() != q_items:
+                            return "任务已停止或队列已变更"
+                        return ""
 
-                    self._dispatch_guard = still_targeted
-                    proceed_send = still_targeted()
-                    if proceed_send and not target_handle.is_default:
-                        # An identically named project in another home must point to the same roots.
-                        def roots_for(base):
-                            matches = [p for p in load_codex_local_projects(base) if project_key(p.name) == proj_key]
-                            return {os.path.normcase(os.path.normpath(p)) for p in matches[0].roots} if len(matches) == 1 else set()
-
-                        roots = roots_for(home)
-                        proceed_send = bool(roots and roots == roots_for(account_mgr.default_codex_home))
-                    if proceed_send and create_fresh_chat:
-                        proceed_send = self._create_new_chat_in_project(win, item_project, codex_home=home)
-                    elif proceed_send:
-                        proceed_send = self._select_project_in_codex(win, item_project, item_thread, codex_home=home)
-                    if not proceed_send:
-                        outcome = SendOutcome("target_mismatch", "无法确认项目、会话或账号归属")
+                    self._dispatch_guard = lambda: not binding_issue() and self._foreground(win)
+                    expected_id = "" if create_fresh_chat else history_id(home, item_project, item_thread)
+                    issue = self._prepare_destination(
+                        win, item_project, item_thread, home, create_fresh_chat, binding_issue, expected_id)
+                    if issue:
+                        outcome = SendOutcome("target_mismatch", issue)
                     else:
                         effective_cfg = replace(
                             cfg,
@@ -3515,7 +3613,10 @@ class CodexAutomationRunner:
                 # 第 4 步：精准出队或短/指数退避
                 # ------------------------------------------------------------
                 if outcome.status in ("target_mismatch", "window_wait"):
-                    delay = 15 if outcome.status == "window_wait" else 25
+                    if self._snapshot_queue_items() != q_items:
+                        self.log(f"[{stage_name}] 队列已更新，取消此次输入并重新调度。", "INFO")
+                        continue
+                    delay = 15 if outcome.status == "window_wait" else 12
                     self.log(f"[{stage_name}] {outcome.detail}，禁止发送，保留队列，{delay} 秒后重新定位。", "WARN")
                     retry_until[proj_key] = time.monotonic() + delay
                     if not cfg.multi_account_parallel:
