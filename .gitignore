@@ -1,0 +1,26 @@
+# Personal config, credentials, logs, and build artifacts
+config.json
+accounts_store.json
+accounts_store.json.*.lock
+accounts_store.json.lock
+*.json.tmp.*
+错误文件/
+run.log
+*.png
+*.bak
+_autostart_once
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+*.exe
+*.zip
+*.log
+*.lock
+*.sqlite*
+*.jsonl
+auth.json
+config.toml
+.env
+HANDOFF.md

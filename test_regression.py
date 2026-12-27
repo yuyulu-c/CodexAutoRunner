@@ -1,0 +1,984 @@
+"""Offline regressions. No desktop interaction or access to production credentials."""
+import base64
+import concurrent.futures
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+import urllib.parse
+import zipfile
+
+from PIL import Image
+
+import codex_account_manager as am
+import codex_core as core
+import codex_multi_instance as mi
+import github_updater as upd
+import relayshift_bridge as bridge
+
+loader = importlib.machinery.SourceFileLoader("client", str(Path(__file__).with_name("codex_client.pyw")))
+client = importlib.util.module_from_spec(importlib.util.spec_from_loader("client", loader))
+loader.exec_module(client)
+
+
+def fake_auth(i, exp=None):
+    claims = {"email": f"user{i}@example.invalid"}
+    if exp is not None:
+        claims["exp"] = exp
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
+    return {"tokens": {"account_id": str(i), "access_token": f"test.{payload}.dummy", "refresh_token": "dummy"}}
+
+
+def add_fake(args):
+    root, i = args
+    return bool(am.NativeAccountManager(root / "store.json", root / "default", root / "instances").upsert_auth_payload(fake_auth(i)))
+
+
+class Sandbox(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / "default"
+        self.instances = self.root / "instances"
+        self.mgr = self.new_manager()
+
+    def new_manager(self):
+        return am.NativeAccountManager(self.root / "store.json", self.home, self.instances)
+
+
+class AccountTests(Sandbox):
+    def test_parallel_writers(self):
+        for executor, start in [(concurrent.futures.ThreadPoolExecutor, 0),
+                                (concurrent.futures.ProcessPoolExecutor, 20)]:
+            with executor(max_workers=4) as ex:
+                self.assertTrue(all(ex.map(add_fake, [(self.root, i) for i in range(start, start + 20)])))
+        self.assertEqual(len(self.mgr._load_store()["accounts"]), 40)
+
+    def test_malformed_store_not_overwritten(self):
+        self.mgr.store_path.write_text("{")
+        with self.assertRaises(RuntimeError):
+            self.mgr.upsert_auth_payload(fake_auth(1))
+        self.assertEqual(self.mgr.store_path.read_text(), "{")
+
+    def test_refresh_coalesced_and_synced(self):
+        a = self.mgr.upsert_auth_payload(fake_auth(1))
+        b = self.mgr.upsert_auth_payload(fake_auth(2))
+        iso = self.instances / "one" / "codex_home"
+        other = self.instances / "two" / "codex_home"
+        for h in [self.home, iso]:
+            self.mgr.write_auth_json(a.account_id, h)
+        self.mgr.write_auth_json(b.account_id, other)
+        old = (other / "auth.json").read_bytes()
+        ready = threading.Event()
+
+        def refresh(*args, **kwargs):
+            ready.set()
+            time.sleep(.25)
+            return 200, fake_auth(1, int(time.time()) + 3600)["tokens"], ""
+
+        with patch.object(am, "_http_json_request", side_effect=refresh) as http:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                first = ex.submit(self.mgr.refresh_access_token, a.account_id)
+                self.assertTrue(ready.wait(3))
+                second = ex.submit(self.new_manager().refresh_access_token, a.account_id)
+                self.assertTrue(first.result() and second.result())
+            self.assertEqual(http.call_count, 1)
+        self.assertTrue(old == (other / "auth.json").read_bytes())
+        for h in [self.home, iso]:
+            self.assertTrue(json.loads((h / "auth.json").read_bytes())["tokens"] == self.mgr.get_account_record(a.account_id)["tokens"])
+        self.mgr.upsert_auth_payload(fake_auth(1), automatic=True)
+        self.assertTrue(am.extract_identity_from_tokens(self.mgr.get_account_record(a.account_id)["tokens"])["access_exp"] > time.time())
+
+    def test_stale_default_binding_not_used(self):
+        a = self.mgr.upsert_auth_payload(fake_auth(1))
+        self.mgr.write_auth_json(a.account_id)
+        (self.home / "auth.json").write_text("{}")
+        self.assertIsNone(self.mgr.get_bound_account_id())
+
+    def test_migration_and_shared_email(self):
+        a = self.mgr.upsert_auth_payload(fake_auth(1))
+        item = core.QueueItem(target_account_id="legacy", target_account_email=a.email)
+        self.assertEqual(self.mgr.map_legacy_ids(["legacy", a.account_id], [item]), [a.account_id])
+        auth = fake_auth(1)
+        auth["tokens"]["account_id"] = "alt"
+        b = self.mgr.upsert_auth_payload(auth)
+        self.assertNotEqual(a.account_id, b.account_id)
+        self.assertEqual(core.filter_candidate_accounts_for_item(item, [a, b], None), [])
+        self.assertEqual(self.mgr.map_legacy_ids(["legacy"], [item]), ["legacy"])
+
+    def test_expiry_and_network_errors(self):
+        for expiry in (0, int(time.time()), "bad"):
+            a = self.mgr.upsert_auth_payload(fake_auth(1, expiry))
+            with patch.object(am, "_http_json_request", return_value=(400, {}, "invalid_grant")) as http:
+                result = self.mgr.refresh_single_quota(a.account_id)
+                self.assertEqual(http.call_count, 1)
+                self.assertFalse(result.has_usable_quota)
+                self.assertTrue(result.is_subscription_invalid)
+        a = self.mgr.upsert_auth_payload(fake_auth(1))
+        with patch.object(am, "_http_json_request", return_value=(200, {"rate_limit":{"primary_window":{"used_percent": 10}}}, "")):
+            self.assertTrue(self.mgr.refresh_single_quota(a.account_id).has_usable_quota)
+        for response in [(200, {}, ""), (403, {}, ""), OSError()]:
+            with patch.object(am, "_http_json_request", side_effect=[response]):
+                result = self.mgr.refresh_single_quota(a.account_id)
+                self.assertFalse(result.has_usable_quota or result.is_subscription_invalid)
+
+    def test_refresh_boundary(self):
+        with patch.object(am.time, "time", return_value=10000):
+            for exp in [10120, 10121]:
+                a = self.mgr.upsert_auth_payload(fake_auth(1, exp))
+                with patch.object(self.mgr, "refresh_access_token", return_value=False) as refresh, \
+                        patch.object(am, "_http_json_request", return_value=(200, {}, "")):
+                    self.mgr.refresh_single_quota(a.account_id)
+                    self.assertEqual(refresh.call_count, int(exp == 10120))
+
+    def test_browser_cleanup(self):
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            port = busy.getsockname()[1]
+            busy.listen()
+            with patch.object(am, "OAUTH_LISTEN_PORT", port), patch.object(am.webbrowser, "open") as launch:
+                with self.assertRaisesRegex(RuntimeError, "监听"):
+                    self.mgr.login_via_oauth()
+                launch.assert_not_called()
+        with patch.object(am, "OAUTH_LISTEN_PORT", port), patch.object(am.webbrowser, "open", side_effect=[False, OSError(), True]):
+            for reason in ("浏览器", "浏览器", "超时"):
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    self.mgr.login_via_oauth(timeout_sec=0.15)
+            event = threading.Event()
+            event.set()
+            with self.assertRaisesRegex(RuntimeError, "取消"):
+                self.mgr.login_via_oauth(cancel_event=event)
+
+    def test_bad_state_ignored_and_error_body_never_echoed(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        def browser(url):
+            state = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["state"][0]
+            for query in ["state=wrong&error=ignored", "code=dummy&state=" + state]:
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+                    s.sendall(f"GET /auth/callback?{query} HTTP/1.0\r\n\r\n".encode())
+            return True
+
+        with patch.object(am, "OAUTH_LISTEN_PORT", port), patch.object(am.webbrowser, "open", browser), \
+                patch.object(am, "_http_json_request", return_value=(400, {}, "untrusted body")):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 400") as err:
+                self.mgr.login_via_oauth(timeout_sec=3)
+            self.assertNotIn("untrusted", str(err.exception))
+
+    def test_redaction(self):
+        self.assertNotIn("dummy", am.redact_secrets('{"access_token":"dummy", "id_token": "dummy"} Bearer dummy refresh_token=dummy'))
+
+
+class InstanceTests(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.multi = mi.CodexMultiInstanceManager(self.home, max_parallel_instances=1)
+        self.multi.instances_root = self.instances
+        self.handle = self.multi.get_isolated_instance("test")
+
+    def test_profile_boundaries(self):
+        ud = str(self.handle.electron_user_data)
+        def proc(pid, ppid, *args, born=0):
+            return Mock(info=dict(pid=pid, ppid=ppid, name="ChatGPT.exe", cmdline=["app", *args], create_time=born))
+        procs = [proc(1, 0), proc(2, 1, "--user-data-dir=" + ud, born=100), proc(3, 2),
+                 proc(4, 3), proc(5, 4), proc(6, 1, "--user-data-dir=" + ud + "2"),
+                 proc(7, 1000, "--type=renderer"), proc(8, 1, "--user-data-dir", ud),
+                 proc(9, 1, "--type=renderer"), proc(10, 2, "--type=renderer", born=10)]
+        with patch.object(mi.psutil, "process_iter", return_value=procs):
+            self.assertEqual(self.multi.find_running_instance_pids(self.handle), {2, 3, 4, 5, 8})
+            self.assertEqual(self.multi.find_running_instance_pids(self.multi.get_default_instance()), {1, 9})
+            self.assertTrue(self.multi.has_capacity(self.handle, self.multi.running_profiles()))
+            with self.assertRaisesRegex(RuntimeError, "上限"):
+                self.multi.launch_instance(self.multi.get_isolated_instance("new"), Mock())
+
+    def test_seed_merge_preserves_private_state(self):
+        self.home.mkdir()
+        gs = ".codex-global-state.json"
+        dst = self.handle.codex_home / gs
+        dst.parent.mkdir(parents=True)
+        dst.write_text(json.dumps({"local-projects":{"a":{"name":"local"}}, "project-order":["a"],"other":1}))
+        (self.home / gs).write_text(json.dumps({"local-projects":{"a":{}, "b":{}}, "project-order":["b","a"], "other":2}))
+        for _ in range(2):
+            self.multi.seed_instance_codex_home(self.handle, Mock())
+        self.assertEqual(json.loads(dst.read_text()), {"local-projects":{"a":{"name":"local"}, "b":{}}, "project-order":["a","b"],"other":1})
+        state = {"local-projects":[{"id":"a"}]}
+        mi.merge_project_state(state, {"local-projects":[{"id":"a"},{"project_id":"b"}]})
+        self.assertEqual(len(state["local-projects"]), 2)
+        dst.write_text("{")
+        with self.assertRaises(ValueError):
+            self.multi.seed_instance_codex_home(self.handle, Mock())
+        self.assertEqual(dst.read_text(), "{")
+
+    def test_cold_window_waits_for_focus_and_render(self):
+        runner = core.CodexAutomationRunner()
+        mgr = Mock()
+        mgr.find_running_instance_pids.return_value = {10}
+        mgr.launch_instance.return_value = self.handle
+        mgr.get_default_instance.return_value = self.handle
+        win = Mock()
+        with patch.object(core, "find_codex_window", return_value=(win,"","")) as find, \
+                patch.object(core, "focus_window", side_effect=[False, True, True]), \
+                patch.object(core, "scan_codex_ui", side_effect=[Mock(input_control=None, visual=None, ocr_input_point=None),Mock()]), \
+                patch.object(runner, "_sleep"), patch.object(runner, "_restore_project_navigation", return_value=False):
+            self.assertIs(runner._ensure_codex_open("", "", "", instance_handle=self.handle, multi_mgr=mgr, account_mgr=Mock())[0], win)
+            self.assertEqual(find.call_count, 3)
+            self.assertEqual(find.call_args.kwargs["allowed_pids"], {10})
+
+    def test_close_refuses_busy(self):
+        with patch.object(mi, "get_codex_work_status", return_value=bridge.CodexWorkStatus(True)), patch.object(mi.psutil, "Process") as proc:
+            with self.assertRaises(RuntimeError):
+                self.multi.close_instance(self.handle)
+            proc.assert_not_called()
+
+    def test_existing_default_never_relaunched_on_focus_or_render_failure(self):
+        runner = core.CodexAutomationRunner()
+        win = Mock()
+        with patch.object(self.multi, "find_running_instance_pids", side_effect=[{10},set(),{10},{10},{10}]), \
+                patch.object(core, "find_codex_window", side_effect=[RuntimeError(),(win,"",""),(win,"",""),(win,"","")]), \
+                patch.object(core, "focus_window", side_effect=[False, True, True]), \
+                patch.object(core, "scan_codex_ui", side_effect=[Mock(input_control=None,visual=None,ocr_input_point=None),
+                                                                  Mock()]), \
+                patch.object(runner, "_sleep"),patch.object(runner, "_launch_codex_app") as launch, \
+                patch.object(runner, "_restore_project_navigation",return_value=False):
+            self.assertIs(runner._ensure_codex_open("","","",multi_mgr=self.multi)[0],win)
+            launch.assert_not_called()
+
+    def test_cold_default_launch_once_and_recheck_after_discovery(self):
+        runner = core.CodexAutomationRunner()
+        win = Mock()
+        with patch.object(core,"discover_codex_launch_targets",return_value=[("appid","test")]), \
+                patch.object(core,"find_codex_window",return_value=(win,"","")),patch.object(core,"focus_window",return_value=True), \
+                patch.object(core,"scan_codex_ui",return_value=Mock()),patch.object(runner,"_sleep"), \
+                patch.object(runner,"_start_default_target",return_value=True) as launch, \
+                patch.object(self.multi,"find_running_instance_pids") as pids:
+            pids.side_effect = [set(),set(),{10},{10}]
+            self.assertIs(runner._ensure_codex_open("","","",multi_mgr=self.multi)[0],win)
+            launch.assert_not_called()
+            pids.side_effect = [set(),set(),set(),set(),{10}]
+            self.assertIs(runner._ensure_codex_open("","","",multi_mgr=self.multi)[0],win)
+            launch.assert_called_once()
+
+    def test_no_pid_does_not_override_active_work(self):
+        runner = core.CodexAutomationRunner()
+        with patch.object(core,"discover_codex_launch_targets",return_value=[("appid","test")]), \
+                patch.object(self.multi,"find_running_instance_pids",return_value=set()), \
+                patch.object(core,"get_codex_work_status",return_value=bridge.CodexWorkStatus(True)), \
+                patch.object(runner,"_start_default_target") as launch:
+            with self.assertRaisesRegex(RuntimeError,"不重复启动"):
+                runner._launch_codex_app("","",self.multi)
+            launch.assert_not_called()
+
+    def test_two_default_roots_refuse_close_or_launch(self):
+        procs = [Mock(info=dict(pid=pid,ppid=parent,name="ChatGPT.exe",cmdline=["app"]))
+                 for pid,parent in [(1,101),(2,202)]]
+        with patch.object(mi.psutil,"process_iter",return_value=procs),patch.object(mi.psutil,"Process") as proc, \
+                patch.object(mi,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)), \
+                patch.object(core.CodexAutomationRunner,"_launch_codex_app") as launch:
+            with self.assertRaisesRegex(RuntimeError,"多个默认"):
+                self.multi.close_instance(self.multi.get_default_instance())
+            with self.assertRaisesRegex(RuntimeError,"多个默认"):
+                core.CodexAutomationRunner()._ensure_codex_open("","","",multi_mgr=self.multi)
+            proc.assert_not_called()
+            launch.assert_not_called()
+
+    def test_binding_changes_before_isolated_launch(self):
+        account = Mock()
+        account.get_bound_account_id.return_value = self.handle.account_id
+        with patch.object(self.multi,"seed_instance_codex_home") as seed,patch.object(mi.subprocess,"Popen") as popen:
+            with self.assertRaisesRegex(RuntimeError,"已绑定默认"):
+                self.multi.launch_instance(self.handle,account)
+            seed.assert_not_called()
+            popen.assert_not_called()
+
+    def test_slow_alias_launch_does_not_submit_second_launch(self):
+        exe = self.root / "dummy.exe"
+        exe.touch()
+        with patch.object(self.multi,"find_running_instance_pids",return_value=set()), \
+                patch.object(self.multi,"running_profiles",return_value=set()),patch.object(self.multi,"seed_instance_codex_home"), \
+                patch.object(self.multi,"_launch_via_desktop_package") as fallback,patch.object(mi.subprocess,"Popen") as alias, \
+                patch.object(mi.time,"monotonic",side_effect=[0,30]):
+            with self.assertRaisesRegex(RuntimeError,"超时"):
+                self.multi._launch_locked(self.handle,Mock(),str(exe),"",18,None)
+            alias.assert_called_once()
+            fallback.assert_not_called()
+
+    def test_same_default_manual_switch_is_noop(self):
+        app = client.CodexClientApp.__new__(client.CodexClientApp)
+        app.account_mgr = Mock()
+        app.account_mgr.get_bound_account_id.return_value = "test"
+        app._append_log = Mock()
+        with patch.object(client.threading,"Thread") as worker,patch.object(client,"get_codex_work_status") as work:
+            app._switch_default_account_async("test","")
+            work.assert_not_called()
+            worker.assert_not_called()
+            app.account_mgr.write_auth_json.assert_not_called()
+
+    def test_switch_revalidates_isolate_and_state_under_launch_lock(self):
+        account = Mock()
+        account.get_bound_account_id.return_value = "a"
+        with patch.object(self.multi,"find_running_instance_pids") as pids, \
+                patch.object(mi,"get_codex_work_status") as status:
+            pids.side_effect = [{10},{20}]
+            with self.assertRaisesRegex(RuntimeError,"已有多开"):
+                self.multi.bind_default_for_switch(account,"b","a")
+            pids.side_effect = None
+            pids.return_value = set()
+            status.return_value = bridge.CodexWorkStatus(True,last_event="state_unavailable")
+            with self.assertRaisesRegex(RuntimeError,"读取失败"):
+                self.multi.bind_default_for_switch(account,"b","a")
+            self.assertFalse(self.multi.bind_default_for_switch(account,"a","a"))
+            with self.assertRaisesRegex(RuntimeError,"绑定已变化"):
+                self.multi.bind_default_for_switch(account,"b","c")
+            account.write_auth_json.assert_not_called()
+            status.return_value = bridge.CodexWorkStatus(False)
+            self.assertTrue(self.multi.bind_default_for_switch(account,"b","a"))
+            account.write_auth_json.assert_called_once_with("b",target_codex_home=self.home)
+
+
+class WorkSignalTests(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.folder = self.home / time.strftime("sessions/%Y/%m/%d")
+        self.folder.mkdir(parents=True)
+        self.path = self.folder / "rollout-test.jsonl"
+
+    def write(self,*events):
+        self.path.write_text("\n".join(json.dumps(e if isinstance(e,dict) else
+                               {"type":"event_msg","payload":{"type":e}}) for e in events), encoding="utf8")
+
+    def status(self):
+        return bridge.get_codex_work_status(codex_dir=self.home)
+
+    def index(self,source="guardian_review",archived=0,name="guardian review"):
+        db = sqlite3.connect(self.home / "state_5.sqlite")
+        db.executescript("""
+            CREATE TABLE projects(id,name);
+            CREATE TABLE threads(id,project_id,name,title,cwd,rollout_path,updated_at_ms,archived,thread_source);
+        """)
+        db.execute("INSERT INTO threads VALUES ('t',NULL,?,'','dir',?,0,?,?)",
+                   (name,str(self.path),archived,source))
+        db.commit()
+        db.close()
+
+    def test_screenshot_110159_internal_review_does_not_return_as_pending(self):
+        self.index()
+        self.write({"type":"session_meta"},{"type":"compaction"},{"type":"thread_settings_applied"})
+        self.assertFalse(self.status().is_working)
+        self.write("task_started")
+        self.assertFalse(self.status().is_working)
+
+    def test_archived_entry_not_resurrected_by_directory_scan(self):
+        self.index("user",1,"old")
+        self.write("task_started")
+        self.assertFalse(self.status().is_working)
+
+    def test_unindexed_review_and_real_subagent(self):
+        meta = {"type":"session_meta","payload":{"thread_source":"guardian_review","id":"test"}}
+        self.write(meta,"task_started")
+        self.assertFalse(self.status().is_working)
+        meta["payload"]["thread_source"] = "subagent"
+        self.write(meta,"task_started","thread_settings_applied")
+        self.assertTrue(self.status().is_working)
+        self.assertIn("未关联项目",self.status().describe())
+        self.assertNotIn("当前会话",self.status().describe())
+
+    def test_real_user_named_like_review_stays_protected(self):
+        self.index("user")
+        self.write("task_started","user_message",{"type":"thread_settings_applied"})
+        self.assertTrue(self.status().is_working)
+        self.assertEqual(self.status().last_event,"task_started")
+
+    def test_settings_do_not_create_or_revive_work(self):
+        settings = {"type":"thread_settings_applied"}
+        self.write({"type":"session_meta"},{"type":"compaction"},settings)
+        self.assertFalse(self.status().is_working)
+        self.write("task_started","task_complete",settings)
+        self.assertFalse(self.status().is_working)
+        stale = {"type":"event_msg","timestamp":"2020-01-01T00:00:00Z","payload":{"type":"task_started"}}
+        self.write(stale,settings)
+        self.assertFalse(self.status().is_working)
+        self.write(stale,{"type":"response_item","payload":{"type":"function_call"}},settings)
+        self.assertTrue(self.status().is_working)
+        self.write("task_complete","user_message",settings)
+        self.assertTrue(self.status().is_working)
+
+    def test_unreadable_or_truncated_is_not_idle_or_claimed_busy(self):
+        self.path.write_text('{"type":')
+        state = self.status()
+        self.assertTrue(state.is_working)
+        self.assertEqual(state.label,"待核实")
+        self.assertIn("不完整",state.describe())
+        (self.home / "state_5.sqlite").write_bytes(b"not sqlite")
+        self.assertIn("读取失败",self.status().describe())
+
+    def test_busy_badge_rechecks_without_account_refresh(self):
+        app = client.CodexClientApp.__new__(client.CodexClientApp)
+        app.lbl_work_badge = Mock()
+        app.events = Mock()
+        app._set_work_badge(True, True)
+        self.assertEqual(app.lbl_work_badge.configure.call_args.kwargs["text"],"待核实")
+        self.assertGreater(app._work_badge_check,time.monotonic())
+        with patch.object(client.threading,"Thread",side_effect=lambda target,daemon: Mock(start=target)), \
+                patch.object(client,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)):
+            app._recheck_work_badge()
+        app.events.put.assert_called_once_with(("work_badge",(False,False)))
+        app._set_work_badge(False)
+        self.assertFalse(app._work_badge_check)
+
+
+class SchedulingTests(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.a = bridge.CodexAccountInfo("a","a","a","",hourly_pct=85,weekly_pct=75,quota_status="ok")
+        self.runner = core.CodexAutomationRunner(log_cb=lambda *args: None)
+
+    def plan(self, items, **kwargs):
+        return core.select_dispatchable_queue_candidate(items,[self.a],"a",[],lambda p,t: bridge.CodexWorkStatus(p=="busy"),**kwargs)
+
+    def test_skip_busy_then_cooling(self):
+        q = [core.QueueItem(project=p) for p in ("busy","cool","next")]
+        self.assertEqual(self.plan(q, cooldown_remaining=lambda key,w: 10 if key=="cool" else 0)["index"],2)
+        self.assertFalse(self.plan(q, multi_account_parallel=False)["ready"])
+
+    def test_route_never_dispatches_continuation_to_empty_isolate(self):
+        def mode(busy, default, iso, slot=True, same=False):
+            return core.route_for_history("isolated", same_account=same, default_busy=busy,
+                                          default_history=default, isolated_history=iso, capacity=slot)
+        self.assertIn("等待默认实例", mode(True,True,False)[1])
+        self.assertEqual(mode(False,True,False)[0],"switch_default")
+        self.assertEqual(mode(True,True,False,same=True)[0],"default")
+        self.assertIn("主会话",mode(False,False,False)[1])
+        self.assertEqual(mode(True,False,True)[0],"isolated")
+        self.assertIn("上限",mode(True,False,True,False)[1])
+
+    def test_same_account_never_falls_back_to_an_isolate(self):
+        for busy in (True,False):
+            for history in (True,False):
+                mode,reason = core.route_for_history("isolated",same_account=True,default_busy=busy,
+                                                     default_history=history,isolated_history=True,
+                                                     isolated_running=True,capacity=True)
+                self.assertEqual(mode,"default" if history else "")
+        self.assertIn("不为同一账号",reason)
+        mode,reason = core.route_for_history("isolated",same_account=False,default_busy=False,
+                                             default_history=True,isolated_history=False,
+                                             isolated_running=True,capacity=True)
+        self.assertEqual(mode,"")
+        self.assertIn("先关闭",reason)
+
+    def test_locked_elsewhere_no_click_or_submission(self):
+        self.assertTrue(bridge.conversation_locked("已在另一个 应用中 打开"))
+        self.assertTrue(bridge.conversation_locked("Already open in another app"))
+        self.assertFalse(bridge.conversation_locked("Create branch"))
+        self.runner._dispatch_guard = lambda: True
+        with patch.object(core,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)), \
+                patch.object(core,"focus_window",return_value=True),patch.object(self.runner,"_verify_destination",return_value=True), \
+                patch.object(core,"scan_codex_ui",return_value=Mock(conversation_locked=True)), \
+                patch.object(core,"pyautogui") as ui,patch.object(self.runner,"_focus_input_box") as focus:
+            result = self.runner._send_instruction_once(Mock(),"a",False,core.RunConfig(target_project="A"),Mock(),"step",False)
+            self.assertEqual(result.status,"target_mismatch")
+            focus.assert_not_called()
+            self.assertFalse(ui.mock_calls)
+
+    def test_route_eligibility_preserves_pin_fifo_and_barrier(self):
+        b = bridge.CodexAccountInfo("b","b","b","",hourly_pct=95,weekly_pct=95,quota_status="ok")
+        def plan(q):
+            return core.select_dispatchable_queue_candidate(
+                q,[b,self.a],"a",["b"],lambda p,t: bridge.CodexWorkStatus(False),
+                instance_route=lambda item,acc: ("default","") if acc == self.a else ("","没有主会话"))
+        pinned = core.QueueItem(project="A",target_account_id="b")
+        auto = core.QueueItem(project="A")
+        other = core.QueueItem(project="B")
+        self.assertEqual(plan([auto])["account"],self.a)
+        blocked = plan([pinned,auto,core.QueueItem(kind="wait"),other])
+        self.assertFalse(blocked["ready"])
+        self.assertIn("没有主会话",blocked["blockers"][0])
+        self.assertEqual(plan([pinned,auto,other])["index"],2)
+
+    def test_empty_home_does_not_create_or_click(self):
+        empty = bridge.LocalCodexProject("p","A",0)
+        with patch.object(core,"load_codex_local_projects",return_value=[empty]), \
+                patch.object(self.runner,"_locate_project_in_sidebar") as locate, \
+                patch.object(self.runner,"_create_new_chat_in_project") as create:
+            self.assertFalse(self.runner._select_project_in_codex(Mock(),"A",codex_home=self.home))
+            locate.assert_not_called()
+            create.assert_not_called()
+        empty.threads = [bridge.LocalCodexThread("1","Title"),bridge.LocalCodexThread("2","Title longer")]
+        self.assertIsNone(core.continuation_thread([empty],"A","Tit"))
+        self.assertEqual(core.continuation_thread([empty],"A","Title").thread_id,"1")
+
+    def test_busy_default_and_empty_isolate_hold_pinned_job(self):
+        item = core.QueueItem(text="x",project="A",thread="Title",target_account_id="a")
+        cfg = core.RunConfig(prompt_queue=[item],use_relayshift=True,multi_account_parallel=True,account_backend="native")
+        main = bridge.LocalCodexProject("p","A",0,threads=[bridge.LocalCodexThread("1","Title")])
+        empty = bridge.LocalCodexProject("p","A",0)
+        with patch.object(core.Path,"home",return_value=self.root),patch.object(core,"NativeAccountManager") as am, \
+                patch.object(core,"CodexMultiInstanceManager") as mm,patch.object(core.auto,"UIAutomationInitializerInThread"), \
+                patch.object(core,"get_codex_work_status",side_effect=lambda *a,**kw: bridge.CodexWorkStatus(kw["scope"]=="any")), \
+                patch.object(core,"load_codex_local_projects",side_effect=lambda h:[main if h == self.home else empty]), \
+                patch.object(self.runner,"_ensure_codex_open") as launch,patch.object(self.runner,"_restart_codex_desktop") as restart, \
+                patch.object(self.runner,"_wait_until",side_effect=core.TaskStoppedError) as wait, \
+                patch.object(core,"pyautogui") as ui,patch.object(core,"KeepAwake"):
+            am.return_value.map_legacy_ids.return_value = []
+            am.return_value.list_accounts.return_value = ([self.a],"b")
+            am.return_value.default_codex_home = self.home
+            mm.return_value.get_isolated_instance.return_value.codex_home = self.instances
+            mm.return_value.profile_running.return_value = False
+            with self.assertRaises(core.TaskStoppedError):
+                self.runner.run(cfg)
+            self.assertIn("等待默认实例",wait.call_args.kwargs["phase"])
+            empty.threads = [bridge.LocalCodexThread("2","Title")]
+            wait.reset_mock()
+            with self.assertRaises(core.TaskStoppedError):
+                self.runner.run(cfg)
+            self.assertIn("等待默认实例",wait.call_args.kwargs["phase"])
+            launch.assert_not_called()
+            restart.assert_not_called()
+            am.return_value.write_auth_json.assert_not_called()
+            self.assertFalse(ui.mock_calls)
+            self.assertEqual(self.runner._peek_head_item(),item)
+
+    def test_other_project_same_bound_account_reuses_default_only(self):
+        item = core.QueueItem(text="x",project="B",new_chat=True,target_account_id="a")
+        cfg = core.RunConfig(prompt_queue=[item],use_relayshift=True,multi_account_parallel=True,account_backend="native")
+        handle = mi.CodexInstanceHandle("a","a",self.home,self.home,True)
+        with patch.object(core.Path,"home",return_value=self.root),patch.object(core,"NativeAccountManager") as am, \
+                patch.object(core,"CodexMultiInstanceManager") as mm,patch.object(core.auto,"UIAutomationInitializerInThread"), \
+                patch.object(core,"get_codex_work_status",side_effect=lambda *a,**kw: bridge.CodexWorkStatus(kw["scope"]=="any",project_name="A")), \
+                patch.object(self.runner,"_ensure_codex_open",side_effect=core.TaskStoppedError) as launch, \
+                patch.object(self.runner,"_restart_codex_desktop") as restart,patch.object(self.runner,"_wait_for_unlock",return_value=True), \
+                patch.object(self.runner,"_wait_until",side_effect=AssertionError("should not wait")), \
+                patch.object(core,"pyautogui") as ui,patch.object(core,"KeepAwake"):
+            am.return_value.map_legacy_ids.return_value = []
+            am.return_value.list_accounts.return_value = ([self.a],"a")
+            am.return_value.get_bound_account_id.return_value = "a"
+            mm.return_value.get_default_instance.return_value = handle
+            with self.assertRaises(core.TaskStoppedError):
+                self.runner.run(cfg)
+            self.assertIs(launch.call_args.kwargs["instance_handle"],handle)
+            mm.return_value.get_isolated_instance.assert_not_called()
+            mm.return_value.bind_default_for_switch.assert_not_called()
+            mm.return_value.launch_instance.assert_not_called()
+            restart.assert_not_called()
+            am.return_value.write_auth_json.assert_not_called()
+            self.assertFalse(ui.mock_calls)
+
+    def test_repeat_persistence_finite_and_infinite(self):
+        a = core.QueueItem(text="hello", project="A", repeat_count=3, target_account_id="a")
+        b = core.QueueItem(text="later", project="B", repeat_count=0)
+        self.runner.set_prompt_queue([a,b,core.QueueItem(kind="wait",delay_sec=10)])
+        for n in (3,2,1):
+            head = self.runner._peek_head_item()
+            self.assertEqual(head.repeat_count, n)
+            _, rest = self.runner._pop_item_matching(head)
+            self.runner.set_prompt_queue(json.loads(json.dumps(rest)))
+        for _ in range(5):
+            self.assertEqual(self.runner._peek_head_item(), b)
+            _, rest = self.runner._pop_item_matching(b)
+            self.assertEqual(len(rest),2)
+            self.assertEqual(rest[0]["repeat_count"],0)
+        self.assertEqual(self.runner._snapshot_queue_items()[1].kind,"wait")
+
+    def test_loop_held_in_fifo_slot_and_invalid_counts(self):
+        for val in [None, -1, 1.5, "x", False, 100000]:
+            item = core.normalize_queue_item({"text":"a","repeat_count":val})
+            self.assertEqual(item.repeat_count,1)
+        items = [core.QueueItem(text="a",project="A",repeat_count=0),core.QueueItem(text="b",project="A"),
+                 core.QueueItem(text="c",project="B",repeat_count=2),core.QueueItem(kind="wait")]
+        self.runner.set_prompt_queue(items)
+        plan = self.plan(items,cooldown_remaining=lambda k,w: 100 if k=="a" else 0)
+        self.assertEqual(plan["index"],2)
+        self.runner._pop_item_matching(plan["item"],plan["index"])
+        self.assertEqual([t.repeat_count for t in self.runner._snapshot_queue_items()],[0,1,1,1])
+
+    def test_receipt_wins_over_stale_ui_and_new_once(self):
+        item = core.QueueItem(text="a", project="A", repeat_count=2, new_chat=True)
+        self.runner.set_prompt_queue([item])
+        revision, stale = self.runner.queue_with_revision()
+        self.runner._pop_item_matching(item, continue_after_first=True)
+        self.assertFalse(self.runner.set_prompt_queue(stale, expected_revision=revision))
+        self.assertEqual(self.runner._peek_head_item().repeat_count, 1)
+        self.assertFalse(self.runner._peek_head_item().new_chat)
+
+    def test_valid_confirmed_send_loop_job(self):
+        cfg = core.RunConfig(prompt_queue=[core.QueueItem(text="x",project="A",repeat_count=0),
+                                          core.QueueItem(text="y",project="B")], use_relayshift=False,max_cycles=2)
+        with patch.object(core.Path,"home",return_value=self.root),patch.object(core,"NativeAccountManager") as am_cls, \
+                patch.object(core,"CodexMultiInstanceManager") as mm_cls, patch.object(core.auto,"UIAutomationInitializerInThread"), \
+                patch.object(core,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)), \
+                patch.object(self.runner,"_ensure_codex_open",return_value=(Mock(ProcessId=123),"","")), \
+                patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
+                patch.object(self.runner,"_wait_for_unlock",return_value=True), \
+                patch.object(self.runner,"_select_project_in_codex",return_value=True), \
+                patch.object(self.runner,"_send_instruction_once",return_value=core.SendOutcome("confirmed","")) as send, \
+                patch.object(self.runner,"_wait_until",side_effect=AssertionError("unexpected wait")), \
+                patch.object(core,"pyautogui"),patch.object(core,"KeepAwake"):
+            mm_cls.return_value.find_running_instance_pids.return_value = {123}
+            mm_cls.return_value.get_default_instance.return_value = mi.CodexInstanceHandle("", "", self.home, self.home, True)
+            am_cls.return_value.map_legacy_ids.return_value = []
+            self.assertEqual(self.runner.run(cfg),0)
+            self.assertEqual([c.kwargs["prompt_text"] for c in send.call_args_list],["x","y"])
+            self.assertEqual(self.runner.get_prompt_queue(), [cfg.prompt_queue[0].to_dict()])
+
+    def test_queue_ui_repeat_callback(self):
+        app = client.CodexClientApp.__new__(client.CodexClientApp)
+        row = core.QueueItem(text="a",project="A").to_dict()
+        app._prompt_queue = [row]
+        app._sync_queue_change = Mock()
+        app._set_queue_repeat(row,0)
+        self.assertEqual(row["repeat_count"],0)
+        app._set_queue_repeat(dict(row), 6)
+        self.assertEqual(row["repeat_count"],0)
+        app._sync_queue_change.assert_called_once_with(select_idx=0)
+
+    def test_title_unique_prefix_and_missing_characters(self):
+        name = "123456789abcXXX123456789abc123456789abc"
+        self.assertTrue(bridge.matches_unique_title(name[:12],name,[name]))
+        self.assertFalse(bridge.matches_unique_title(name[:12],name,[name,name+"!"]))
+        self.assertFalse(bridge.matches_unique_title(name[:12],name,[name,name[:12]+"extra"]))
+        self.assertTrue(bridge.matches_unique_title(name.replace("XXX",""),name,[name]))
+        self.assertFalse(bridge.matches_unique_title(name.replace("XXX","ZZ"),name,[name]))
+        self.assertFalse(bridge.matches_unique_title("123",name,[name]))
+
+    def test_bottom_return_to_top_then_down(self):
+        local = bridge.LocalCodexProject("p","A",0)
+        wr = (0,0,1600,1000)
+        shot = Image.new("RGB",(1600,1000))
+        match = bridge.SidebarProject("A",(0,0,0,0),(100,450))
+        pages = [("", [bridge.SidebarProject("AA",(0,0,0,0),(100,450))])]*4 + [("",[match])]
+        with patch.object(self.runner,"_restore_project_navigation",return_value=False), \
+                patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
+                patch.object(core,"get_rect_tuple",return_value=wr),patch.object(core,"focus_window",return_value=True), \
+                patch.object(core,"pyautogui") as ui,patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
+                patch.object(core,"parse_codex_sidebar_and_header",side_effect=pages), \
+                patch.object(core,"load_codex_local_projects",return_value=[local,bridge.LocalCodexProject("q","AA",1)]) as load:
+            hit = self.runner._locate_project_in_sidebar(Mock(),"A",codex_home=self.home)
+            self.assertIs(hit[0],match)
+            load.assert_called_once_with(self.home)
+            self.assertEqual([c.args[0] for c in ui.scroll.call_args_list],[240,240,-240])
+
+    def test_adaptive_sidebar_rejects_main_pane(self):
+        shot = Image.new("RGB",(1600,900), "white")
+        self.assertIsNone(bridge.detect_sidebar_right_x(shot))
+        shot.paste((190,190,190),(0,0,251,900))
+        self.assertEqual(bridge.detect_sidebar_right_x(shot),251)
+        lines = [bridge.OcrLine(20,242,100,270,"A","A"),bridge.OcrLine(252,300,269,320,"B","B")]
+        info = {}
+        with patch.object(bridge,"run_windows_ocr",return_value=lines):
+            _, rows = bridge.parse_codex_sidebar_and_header(shot,0,0,["A","B"],sidebar_only=True,diagnostics=info)
+        self.assertEqual([p.name for p in rows],["A"])
+        self.assertEqual(info["width"],251)
+
+    def test_unknown_sidebar_no_blind_scroll_and_uia_fallback(self):
+        wr = (0,0,1600,850)
+        shot = Image.new("RGB",(1600,850))
+        local = bridge.LocalCodexProject("p","A",0)
+        visible = Mock(Name="A", ControlTypeName="ButtonControl", IsOffscreen=False)
+        wrong = Mock(Name="A", ControlTypeName="ButtonControl", IsOffscreen=False)
+        hidden = Mock(Name="A", ControlTypeName="ButtonControl", IsOffscreen=True)
+        with patch.object(self.runner,"_restore_project_navigation",return_value=False), \
+                patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
+                patch.object(core,"get_rect_tuple",side_effect=lambda c: (15,250,180,286) if c is visible else
+                             (600,250,810,283) if c is wrong else wr),patch.object(core,"focus_window",return_value=True), \
+                patch.object(core,"pyautogui") as ui,patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
+                patch.object(bridge,"run_windows_ocr",return_value=[]),patch.object(core.auto,"WalkControl") as walk, \
+                patch.object(core,"load_codex_local_projects",return_value=[local]):
+            walk.return_value = [(wrong,1),(hidden,2)]
+            self.assertIsNone(self.runner._locate_project_in_sidebar(Mock(),"A")[0])
+            walk.return_value = [(visible,1)]
+            self.assertEqual(self.runner._locate_project_in_sidebar(Mock(),"A")[0].name,"A")
+            self.assertFalse(ui.mock_calls)
+
+    def test_thread_below_fold_one_notch(self):
+        wr = (0,0,1600,1000)
+        shot = Image.new("RGB",(1600,1000))
+        local = bridge.LocalCodexProject("p","A",0,threads=[bridge.LocalCodexThread("t","Wanted")])
+        title = bridge.SidebarThread("Wanted",(0,0,1,1),(100,680))
+        row = bridge.SidebarProject("A",(0,0,1,1),(100,620))
+        last = bridge.SidebarProject("A",(0,0,1,1),(100,450),[title])
+        with patch.object(self.runner,"_sidebar_controls",return_value=[]), \
+                patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
+                patch.object(core,"get_rect_tuple",return_value=wr),patch.object(core,"focus_window",return_value=True), \
+                patch.object(core,"pyautogui") as ui,patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
+                patch.object(core,"parse_codex_sidebar_and_header",side_effect=[("",[row]),("",[row]),("",[last])]), \
+                patch.object(core,"load_codex_local_projects",return_value=[local]):
+            self.assertIs(self.runner._locate_project_in_sidebar(Mock(),"A",wanted_title="Wanted")[0],last)
+            ui.scroll.assert_called_once_with(-120)
+
+    def test_pinned_and_side_threads(self):
+        self.home.mkdir()
+        db = sqlite3.connect(self.home / "state_5.sqlite")
+        db.executescript("""
+            CREATE TABLE projects(id,name,position,updated_at_ms);
+            INSERT INTO projects VALUES('a','alpha',1,1);
+            CREATE TABLE threads(id, name, title, project_id, cwd, updated_at_ms, is_pinned, archived, attached_thread_parent_id, thread_source);
+            INSERT INTO threads VALUES ('1','main','','a','dir',1,1,0,NULL,'user'),
+                ('2','side','','a','dir',2,0,0,'1','user'),('3','child','','a','dir',3,0,0,NULL,'subagent'),
+                ('4','gone','','a','dir',4,0,1,NULL,'user');
+        """)
+        db.close()
+        chats = bridge.load_codex_local_projects(self.home)[0].threads
+        self.assertEqual([t.title for t in chats],["main"])
+        self.assertTrue(chats[0].is_pinned)
+        shot = Image.new("RGB",(1250,900))
+        lines = [bridge.OcrLine(30,y,110,y+24,s,s) for y,s in [(150,"置顶"),(200,"main"),(250,"项目"),(300,"other")]]
+        with patch.object(bridge,"run_windows_ocr",return_value=lines):
+            _, parsed = bridge.parse_codex_sidebar_and_header(shot,0,0,pinned_only=True,sidebar_only=True)
+        self.assertEqual([t.title for t in parsed[0].threads],["main"])
+        with patch.object(self.runner,"_locate_project_in_sidebar",return_value=(parsed[0],Mock(),"",[])) as locate, \
+                patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
+                patch.object(core,"pyautogui") as ui,patch.object(self.runner,"_verify_destination",return_value=True):
+            self.assertTrue(self.runner._select_project_in_codex(Mock(),"alpha",codex_home=self.home))
+            self.assertEqual(locate.call_args.kwargs["pinned_title"],"main")
+            ui.click.assert_called_once_with(70,212)
+            self.assertFalse(self.runner._select_project_in_codex(Mock(),"alpha","side",codex_home=self.home))
+
+    def test_avoid_dot_popup_and_other_pids(self):
+        root = Mock()
+        def window(title,pid):
+            return Mock(Name=title,ProcessId=pid,NativeWindowHandle=0,ControlTypeName="WindowControl")
+        main = window("Codex",1)
+        root.GetChildren.return_value = [window("Dot",1),window("Codex",2),main]
+        with patch.object(core.auto,"GetRootControl",return_value=root),patch.object(core,"get_process_info",return_value=("ChatGPT.exe","openai.codex")), \
+                patch.object(core,"get_rect_tuple",return_value=(0,0,800,600)):
+            self.assertIs(core.find_codex_window(allowed_pids={1})[0],main)
+            with self.assertRaises(RuntimeError):
+                core.find_codex_window(allowed_pids=set())
+
+    def test_dot_restore_named_nav_only(self):
+        name = Mock(ControlTypeName="ButtonControl",Name="Codex")
+        dot = Mock(ControlTypeName="ButtonControl",Name="Dot")
+        with patch.object(core.auto,"WalkControl",return_value=[(dot,1),(name,1)]),patch.object(core,"pyautogui") as ui, \
+                patch.object(core,"get_rect_tuple",side_effect=[(0,0,1000,800),(20,30,120,50)]),patch.object(self.runner,"_foreground",return_value=True):
+            self.assertTrue(self.runner._restore_project_navigation(Mock()))
+            ui.click.assert_called_once_with(70,40)
+
+    def test_wrong_rollout_and_unknown_state_are_not_receipts(self):
+        self.runner._thread_id = "thread"
+        pre = bridge.CodexWorkStatus(False)
+        wrong = bridge.CodexWorkStatus(True,"other","A",last_event="task_started",file_mtime=time.time())
+        correct = bridge.CodexWorkStatus(True,"thread","A",last_event="task_started",file_mtime=time.time())
+        with patch.object(core,"get_codex_work_status",side_effect=[wrong,bridge.CodexWorkStatus(True,last_event="state_unavailable"),correct]), \
+                patch.object(self.runner,"_sleep") as sleep:
+            self.assertTrue(self.runner._wait_rollout_started(pre,time.time(),"A","",codex_home=self.home))
+            self.assertEqual(sleep.call_count,2)
+
+    def test_refresh_does_not_pop_wait(self):
+        self.runner.request_refresh()
+        with patch.object(core,"is_workstation_locked",return_value=False), \
+                patch.object(core.time,"monotonic", side_effect=[1,3]):
+            self.assertEqual(self.runner._wait_queue_delay(1,Mock()),"done")
+
+    def test_fifo_and_wait(self):
+        a = core.QueueItem(project="A",min_hourly_pct=85)
+        b = core.QueueItem(project="a")
+        wait = core.QueueItem(kind="wait",delay_sec=1)
+        c = core.QueueItem(project="C")
+        self.assertFalse(self.plan([a,b,wait,c])["ready"])
+        self.assertEqual(self.plan([a,b,c])["index"],2)
+        self.assertFalse(self.plan([wait,c])["ready"])
+
+    def test_hidden_and_unusable_never_fallback(self):
+        item = core.QueueItem(project="A", target_account_id="missing",target_account_email="a")
+        plan = self.plan([item], hidden_ids={"missing"})
+        self.assertFalse(plan["ready"])
+        self.assertTrue(plan["blockers"])
+        self.assertIsNone(plan["earliest_rec_ts"])
+        self.a.is_subscription_invalid = True
+        self.assertTrue(self.plan([item])["blockers"])
+
+    def test_weekly_threshold_unknown_and_reset(self):
+        self.a.weekly_pct = None
+        self.assertFalse(self.a.meets_quota_threshold(0,20))
+        self.a.weekly_pct = self.a.hourly_pct = 0
+        self.a.weekly_reset_at = 120
+        self.assertIsNone(self.a.next_recovery_ts_for(now_ts=100))
+        self.a.hourly_reset_at = 130
+        self.assertEqual(self.a.next_recovery_ts_for(now_ts=100),130)
+
+    def test_no_fallback_pop(self):
+        self.runner.set_prompt_queue([core.QueueItem(kind="wait",delay_sec=10)])
+        popped, remaining = self.runner._pop_item_matching(core.QueueItem(text="gone"))
+        self.assertIsNone(popped)
+        self.assertEqual(remaining[0]["kind"],"wait")
+
+    def test_work_beyond_first_30_cross_home(self):
+        homes = [self.home,self.instances]
+        for home,name in zip(homes,["A","renamed"]):
+            home.mkdir()
+            with sqlite3.connect(home / "state_5.sqlite") as db:
+                db.executescript("""
+                    CREATE TABLE projects (id TEXT,name TEXT,position INTEGER,updated_at_ms INTEGER);
+                    CREATE TABLE project_roots(project_id TEXT,path TEXT,position INTEGER);
+                    CREATE TABLE threads(id TEXT,project_id TEXT,cwd TEXT,name TEXT,title TEXT,rollout_path TEXT,updated_at_ms INTEGER,archived INTEGER,is_pinned INTEGER);
+                """)
+                db.execute("INSERT INTO projects VALUES ('p',?,0,0)",(name,))
+                db.execute("INSERT INTO project_roots VALUES ('p','root',0)")
+                if home == self.instances:
+                    for i in range(35):
+                        rp = home / f"{i}.jsonl"
+                        rp.write_text(json.dumps({"type":"event_msg","payload":{"type":"task_started" if i==0 else "task_complete"}}))
+                        db.execute("INSERT INTO threads VALUES (?,'p','root','chat','',?,?,0,0)", (str(i),str(rp),i))
+            db.close()
+        self.assertTrue(bridge.get_codex_work_status("A","another",scope="project",codex_homes=homes).is_working)
+        self.assertFalse(bridge.get_codex_work_status("B",scope="project",codex_homes=homes).is_working)
+
+    def test_db_failure_block_and_pending_rollout(self):
+        self.home.mkdir()
+        bad = self.home / "state_5.sqlite"
+        bad.write_bytes(b"not a DB")
+        self.assertTrue(bridge.get_codex_work_status(codex_dir=self.home).is_working)
+        bad.unlink()
+        folder = self.home / time.strftime("sessions/%Y/%m/%d")
+        folder.mkdir(parents=True)
+        (folder / "rollout-test.jsonl").write_text(json.dumps({"type":"event_msg","payload":{"type":"task_started"}}))
+        self.assertTrue(bridge.get_codex_work_status("A",scope="project",codex_dir=self.home).is_working)
+
+    def test_screenshot_reproduction_no_paste_no_send_no_pop(self):
+        cfg = core.RunConfig(prompt_queue=[core.QueueItem(text="instruction",project="A")], use_relayshift=False)
+        with patch.object(core.Path,"home",return_value=self.root),patch.object(core, "NativeAccountManager") as am_cls, \
+                patch.object(core, "CodexMultiInstanceManager") as mm_cls, patch.object(core.auto,"UIAutomationInitializerInThread"), \
+                patch.object(core, "get_codex_work_status", return_value=bridge.CodexWorkStatus(False)), \
+                patch.object(self.runner, "_ensure_codex_open", return_value=(Mock(ProcessId=123), "", "")), \
+                patch.object(self.runner, "_foreground", return_value=True), \
+                patch.object(self.runner, "_wait_for_unlock", return_value=True), \
+                patch.object(self.runner, "_select_project_in_codex", return_value=False) as select, \
+                patch.object(self.runner, "_send_instruction_once") as send, \
+                patch.object(self.runner, "_wait_until", side_effect=core.TaskStoppedError), \
+                patch.object(core, "pyautogui") as ui,patch.object(core, "KeepAwake"):
+            mm_cls.return_value.find_running_instance_pids.return_value = {123}
+            mm_cls.return_value.get_default_instance.return_value = mi.CodexInstanceHandle("", "", self.home, self.home, True)
+            am_cls.return_value.map_legacy_ids.return_value = []
+            with self.assertRaises(core.TaskStoppedError):
+                self.runner.run(cfg)
+            select.assert_called_once()
+            send.assert_not_called()
+            self.assertFalse(ui.mock_calls)
+            self.assertEqual(len(self.runner.get_prompt_queue()),1)
+
+    def test_select_title_not_found_duplicate_or_wrong_header(self):
+        proj = bridge.SidebarProject("A", (0,0,1,1), (0,0), [bridge.SidebarThread("Title",(0,0,1,1),(0,0))])
+        local = bridge.LocalCodexProject("1","A",0,threads=[bridge.LocalCodexThread("t","Title")])
+        with patch.object(self.runner, "_locate_project_in_sidebar", return_value=(proj,local,"Title",[])), \
+                patch.object(core, "load_codex_local_projects", return_value=[local]) as load, \
+                patch.object(core, "pyautogui") as ui, patch.object(self.runner, "_foreground", return_value=True), \
+                patch.object(self.runner, "_sleep"), patch.object(self.runner, "_verify_destination", return_value=False) as verify:
+            self.assertFalse(self.runner._select_project_in_codex(Mock(),"A","missing",codex_home=self.home))
+            ui.click.assert_not_called()
+            self.assertFalse(self.runner._select_project_in_codex(Mock(),"A","Title",codex_home=self.home))
+            load.assert_called_with(self.home)
+            verify.assert_called_once()
+            local.threads.append(bridge.LocalCodexThread("u","Title"))
+            self.assertFalse(self.runner._select_project_in_codex(Mock(),"A","Title",codex_home=self.home))
+            ui.click.assert_called_once()
+
+    def test_new_chat_requires_bound_heading(self):
+        shot = Image.new("RGB",(200,200))
+        for title, valid in [("我们应该在 A 中做些什么",True),("我们应该在 AB 中做些什么",False),("随心输入 历史消息 A",False)]:
+            with patch.object(bridge,"run_windows_ocr",return_value=[Mock(clean_text=title)]):
+                self.assertEqual(bridge.verify_new_chat_project_via_ocr(shot,"A")[0],valid)
+
+    def test_focus_lost_at_submit(self):
+        with patch.object(self.runner,"_verify_destination",return_value=True),patch.object(core,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)), \
+                patch.object(core,"pyautogui") as ui:
+            result = self.runner._submit_once_and_confirm(Mock(),"enter","","",bridge.CodexWorkStatus(False),core.RunConfig(target_project="A"))
+            self.assertEqual(result.status,"target_mismatch")
+            self.assertFalse(ui.mock_calls)
+
+
+class UpdateTests(Sandbox):
+    def test_reject_domains_and_redirects(self):
+        for url in ("http://github.com/x","https://github.com.attacker.invalid/file","https://github.com@evil.invalid/",
+                    "https://github.com:8443/test","https://user@github.com/file","https://evil.invalid/"):
+            with self.assertRaises(ValueError):
+                upd.download_update_asset(url, self.root / "f")
+            with self.assertRaises(ValueError):
+                upd._TrustedRedirects(upd.ASSET_HOSTS).redirect_request(None,None,302,"",{},url)
+        for host in upd.ASSET_HOSTS:
+            upd.validate_url("https://" + host + "/file")
+
+    def test_normalization(self):
+        self.assertEqual(upd.normalize_github_repo("https://github.com/a/b.git"),"a/b")
+        self.assertEqual(upd.normalize_github_repo("../b"),"")
+        self.assertGreater(upd.parse_semver("v2.0.1"),upd.parse_semver("2.0.0"))
+        self.assertEqual(upd.select_best_release_asset([dict(name="../Setup.exe",browser_download_url="https://github.com/f")])[0],"")
+
+    def test_zip_slip(self):
+        for bad in ["../escape", r"a\..\escape","/root","C:/escape","//server/share", "file:stream","con.txt","name. /x","link"]:
+            archive = self.root / "test.zip"
+            with zipfile.ZipFile(archive,"w") as z:
+                z.writestr("good",b"ok")
+                m = zipfile.ZipInfo(bad)
+                if bad == "link":
+                    m.external_attr = 0o120777 << 16
+                z.writestr(m,b"bad")
+            with self.assertRaises(ValueError):
+                upd.extract_update_zip(archive,self.root / "stage")
+            self.assertFalse((self.root / "stage").exists())
+
+    def test_truncated_download(self):
+        resp = Mock(headers={"Content-Length":"10"})
+        resp.read.side_effect = [b"short",b""]
+        with patch.object(upd, "_open") as op:
+            op.return_value.__enter__.return_value = resp
+            with self.assertRaises(ValueError):
+                upd.download_update_asset("https://github.com/file",self.root / "f")
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_cancel_before_update(self):
+        app = client.CodexClientApp.__new__(client.CodexClientApp)
+        app._updating = app.is_busy_op = False
+        app.is_running = True
+        app._stop_task = Mock()
+        with patch.object(client.messagebox,"askyesno",side_effect=[False,True]):
+            self.assertFalse(app._confirm_update(None))
+            app._stop_task.assert_not_called()
+            self.assertTrue(app._confirm_update(None))
+            app._stop_task.assert_called_once()
+            self.assertFalse(app._confirm_update(None))
+
+    def test_powershell_update_with_quoted_paths(self):
+        stage = self.root / "中 文' [stage]"
+        dest = self.root / "安装 目录' [demo]"
+        stage.mkdir()
+        dest.mkdir()
+        archive = self.root / "test.zip"
+        for name in upd.PRESERVE_USER_FILES:
+            (dest / name).write_bytes(b"preserve")
+        with zipfile.ZipFile(archive, "w") as z:
+            for name in upd.PRESERVE_USER_FILES:
+                z.writestr("app/"+name,b"bad")
+            z.writestr("app/sub/test.txt",b"ok")
+            z.writestr("app/probe ' x.py","import json,sys,pathlib\npathlib.Path('result.json').write_text(json.dumps(sys.argv[1:]))")
+        src = upd.extract_update_zip(archive, stage / "payload")
+        args = [str(dest / "probe ' x.py"),'空 格',"""a'b"c""","", "x y\\", "$test;&"]
+        script = upd._write_update_script(stage,src,dest,2147483646,Path(sys.executable),args)
+        proc = subprocess.run(["powershell.exe","-NoProfile","-WindowStyle","Hidden","-ExecutionPolicy","Bypass","-File",str(script)],
+                              capture_output=True,timeout=25,creationflags=upd.CREATE_NO_WINDOW)
+        self.assertEqual(proc.returncode,0,proc.stderr.decode(errors="replace"))
+        result = dest / "result.json"
+        for _ in range(100):
+            if result.exists() and result.stat().st_size:
+                break
+            time.sleep(.05)
+        self.assertEqual(json.loads(result.read_text()),args[1:])
+        self.assertEqual((dest / "sub/test.txt").read_bytes(),b"ok")
+        for name in upd.PRESERVE_USER_FILES:
+            self.assertEqual((dest / name).read_bytes(),b"preserve")
+        self.assertFalse((dest / "_apply_update.ps1").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
