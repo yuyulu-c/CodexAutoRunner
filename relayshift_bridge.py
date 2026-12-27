@@ -1380,49 +1380,80 @@ def detect_sidebar_right_x(window_shot: Image.Image) -> Optional[int]:
     return None
 
 
-def _header_text(crop: Image.Image, line: OcrLine) -> str:
-    """Windows OCR sometimes reads the dropdown chevron as a trailing 'v'."""
-    text = line.clean_text
-    height = line.y2 - line.y1
-    if height < 10 or not text.endswith(("v", "V", "ｖ", "Ｖ")):
-        return text
-    tile = crop.crop((max(line.x1, line.x2 - 3 * height), line.y1, line.x2, line.y2))
-    gray = np.asarray(tile.convert("L"), dtype=np.int16)
-    ink = np.abs(gray - np.median(gray)) > 65
+def _is_dropdown(ink: np.ndarray, bar: int) -> bool:
+    """Recognize the detached, shallow chevron by shape, not the OCR character."""
+    rows = np.flatnonzero(ink.any(axis=1))
+    width = ink.shape[1]
+    if not (0.11 * bar <= width <= 0.30 * bar and 3 <= len(rows) <= 0.18 * bar
+            and abs((rows[0] + rows[-1]) / 2 - ink.shape[0] / 2) <= 0.12 * bar):
+        return False
+    ys = ink.argmax(axis=0)
+    return bool(ink.any(axis=0).all() and abs(int(ys[0]) - int(ys[-1])) <= 2
+                and ys[width // 2] >= max(ys[0], ys[-1]) + 2)
+
+
+def header_box(shot: Image.Image, dpi: int = 0) -> Optional[tuple[int, int, int, int]]:
+    """Locate the left-aligned title between the menu bar and the chat body."""
+    divider = detect_sidebar_right_x(shot)
+    if not divider:
+        return None
+    # Electron's menu height scales with DPI, not with the window's height.
+    gray = np.asarray(shot.crop((divider, 0, shot.width, min(shot.height, 300))).convert("L"),
+                      dtype=np.int16)
+    steps = np.abs(np.diff(gray[:130, 20:], axis=0))
+    edges = np.flatnonzero((steps >= 2).mean(axis=1) >= 0.65) + 1
+    expected = round(35 * dpi / 96) if dpi else 0
+    bars = [int(y) for y in edges if y >= 28 and (not expected or abs(y - expected) <= expected * 0.32)]
+    bar = bars[0] if bars else expected
+    if not 28 <= bar <= 130:
+        return None
+    top, bottom = round(1.21 * bar), round(2.11 * bar)
+    band = gray[top:bottom, 2:]
+    ink = np.abs(band - np.median(band, axis=1, keepdims=True)) > 60
     cols = np.flatnonzero(ink.any(axis=0))
-    gaps = np.flatnonzero(np.diff(cols) >= max(5, height * 0.45))
-    if not gaps.size:
-        return text
-    glyph = ink[:, cols[gaps[-1]+1]:cols[-1]+1]
-    rows = np.flatnonzero(glyph.any(axis=1))
-    width = glyph.shape[1]
-    # Only a detached, shallow, vertically centred down-chevron. Never strip
-    # an ordinary letter from a title or globally relax title matching.
-    if (0.32 * height <= width <= 0.86 * height
-            and 3 <= len(rows) <= 0.46 * height
-            and rows[0] >= height * 0.18 and rows[-1] <= height * 0.82):
-        ys = glyph.argmax(axis=0)
-        if (glyph.any(axis=0).all() and ys[width//2] >= max(ys[0], ys[-1]) + 2
-                and abs(int(ys[0]) - int(ys[-1])) <= 2):
-            return text[:-1].rstrip()
-    return text
+    if not cols.size or not 0.10 * bar <= cols[0] + 2 <= 1.30 * bar:
+        return None
+    # A missing or faint dropdown must not join the far-right action buttons.
+    toolbar = np.flatnonzero((np.diff(cols) > 2 * bar) & (cols[1:] > band.shape[1] * 0.65))
+    if toolbar.size:
+        cols = cols[:toolbar[0]+1]
+    # A chevron may read as a letter, a CJK stroke, or its own OCR line.
+    # Cut before recognition and only at a separated, centred icon.
+    groups = np.split(cols, np.flatnonzero(np.diff(cols) >= max(5, bar * 0.14)) + 1)
+    end = cols[-1] + 1
+    for i in range(1, len(groups)):
+        group = groups[i]
+        if i + 1 < len(groups) and groups[i+1][0] - group[-1] < 0.65 * bar:
+            continue
+        if _is_dropdown(ink[:, group[0]:group[-1]+1], bar):
+            end = groups[i-1][-1] + 1
+            break
+    x = divider + 2
+    return x + int(cols[0]), top, x + int(end), bottom
 
 
-def read_header(window_shot: Image.Image) -> str:
-    w, h = window_shot.size
-    divider = detect_sidebar_right_x(window_shot)
-    left = divider or int(w * 0.20)
-    crop = window_shot.crop((left, 0, int(w * 0.86), max(116, int(h * 0.095))))
-    lines = [ln for ln in run_windows_ocr(crop)
-             if min(44, max(24, int(h * 0.03))) < ln.y1 and ln.clean_text]
-    if not lines:
+def read_header(window_shot: Image.Image, box=None) -> str:
+    box = box or header_box(window_shot)
+    if not box:
         return ""
-    first = lines[0]
-    if divider and first.x1 > max(72, 4 * (first.y2 - first.y1)):
-        return ""  # Only body text, not the left-aligned conversation title.
-    row = sorted((ln for ln in lines if abs(ln.cy - first.cy) <= (first.y2-first.y1) // 2),
-                 key=lambda ln: ln.x1)
-    return " ".join(_header_text(crop, ln) for ln in row).strip()
+    # Normalize dark and light headers to dark text on white, ~40 px per glyph.
+    gray = np.asarray(window_shot.crop(box).convert("L"), dtype=np.float32)
+    bg = np.median(gray)
+    contrast = np.abs(gray - bg) * (255 / max(bg, 255 - bg))
+    rows = np.flatnonzero((contrast > 50).any(axis=1))
+    if len(rows) < 7:
+        return ""
+    tile = Image.fromarray(np.clip(255 - contrast[rows[0]:rows[-1]+1], 0, 255).astype(np.uint8))
+    scale = min(40 / tile.height, 2400 / tile.width)
+    tile = tile.resize((max(1, round(tile.width * scale)), max(1, round(tile.height * scale))),
+                       Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (tile.width + 80, tile.height + 80), "white")
+    canvas.paste(tile, (40, 40))
+    lines = sorted((ln for ln in run_windows_ocr(canvas) if ln.clean_text), key=lambda ln: ln.x1)
+    if (not lines or lines[0].x1 > 55 or lines[-1].x2 < tile.width + 25
+            or any(abs(ln.cy - lines[0].cy) > tile.height * 0.4 for ln in lines)):
+        return ""
+    return " ".join(ln.clean_text for ln in lines)
 
 
 def parse_codex_sidebar_and_header(

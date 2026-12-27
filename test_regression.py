@@ -813,27 +813,155 @@ class SchedulingTests(Sandbox):
         self.assertFalse(bridge.matches_unique_title(name.replace("XXX","ZZ"),name,[name]))
         self.assertFalse(bridge.matches_unique_title("123",name,[name]))
 
+    @staticmethod
+    def _title_frame(background=24, ink=255, literal=False, height=900):
+        shot = Image.new("RGB", (1600, height), (background,)*3)
+        draw = ImageDraw.Draw(shot)
+        draw.rectangle((0,0,388,height-1),fill=(background-5,)*3)
+        draw.rectangle((0,0,1599,51),fill=(background-5,)*3)
+        draw.rectangle((410,16,467,36),fill=(ink,)*3)  # Menu, not title.
+        for x in range(420,580,20):
+            draw.rectangle((x,79,x+14,95),outline=(ink,)*3,width=2)
+        if literal:
+            draw.line([(587,82),(592,96),(598,82)],fill=(ink,)*3,width=2)
+        p = 615 if literal else 589
+        draw.line([(p,85),(p+5,90),(p+9,85)],fill=(ink,)*3,width=1)
+        draw.rectangle((1300,79,1320,95),fill=(ink,)*3)
+        draw.rectangle((420,119,624,138),fill=(ink,)*3)
+        return shot
+
     def test_header_dropdown_not_a_literal_v(self):
-        title = "检查窗口标题与输入区域"
+        title = "检查窗口标题区域"
         for background, ink in [(24,255),(245,0)]:
-            for icon in (True, False):
-                shot = Image.new("L",(1999,1357),background)
-                draw = ImageDraw.Draw(shot)
-                draw.rectangle((0,0,388,1356),fill=background-5)
-                for x in range(420,630,20):
-                    draw.rectangle((x,79,x+14,95),outline=ink,width=2)
-                if icon:
-                    draw.line([(649,85),(654,90),(658,85)],fill=ink,width=1)
-                else:
-                    draw.line([(647,82),(652,96),(658,82)],fill=ink,width=2)
-                lines = [bridge.OcrLine(15,16,56,36,"菜单","菜单"),
-                         bridge.OcrLine(31,78,270,97,title+" v",title+" v"),
-                         bridge.OcrLine(141,115,301,128,"正文","正文")]
-                with patch.object(bridge,"run_windows_ocr",return_value=lines):
+            for literal in (True, False):
+                shot = self._title_frame(background,ink,literal)
+                box = bridge.header_box(shot)
+                self.assertEqual(box[0],420)
+                self.assertLessEqual(abs(box[2] - (599 if literal else 575)),1)
+                def ocr(canvas):
+                    # Only the title should reach OCR, independent of how it reads an arrow.
+                    self.assertEqual(canvas.height,120)
+                    self.assertEqual(canvas.getpixel((0,0)),(255,255,255))
+                    text = title + ("v" if literal else "")
+                    return [bridge.OcrLine(40,40,canvas.width-40,80,text,text)]
+                with patch.object(bridge,"run_windows_ocr",side_effect=ocr):
                     result = bridge.read_header(shot)
-                self.assertEqual(bridge.matches_unique_title(result,title,[title]),icon)
-                self.assertEqual(bridge.matches_unique_title(result,title+"v",[title+"v"]),not icon)
+                self.assertEqual(bridge.matches_unique_title(result,title,[title]),not literal)
+                self.assertEqual(bridge.matches_unique_title(result,title+"v",[title+"v"]),literal)
                 self.assertFalse(bridge.matches_unique_title(result,title,[title,title+"v"]))
+
+    def test_header_does_not_depend_on_window_height_or_accept_body(self):
+        for height in (680,1357,2100):
+            shot = self._title_frame(height=height)
+            self.assertEqual(bridge.header_box(shot), (420,63,575,110))
+            shot.paste((24,)*3,(390,53,1600,111))
+            with patch.object(bridge,"run_windows_ocr") as ocr:
+                self.assertEqual(bridge.read_header(shot),"")
+                ocr.assert_not_called()
+        shot = self._title_frame()
+        shot.paste((24,)*3,(390,0,1600,54))
+        self.assertEqual(bridge.header_box(shot,144),(420,63,575,110))
+        self.assertIsNone(bridge.header_box(Image.new("L",(1000,800)),144))
+
+    def test_header_ocr_requires_complete_single_row(self):
+        shot = self._title_frame()
+        shot.paste((24,)*3,(582,72,615,99))  # No dropdown, far-right actions still visible.
+        self.assertEqual(bridge.header_box(shot),(420,63,575,110))
+        part = bridge.OcrLine(40,40,210,80,"","检查窗口")
+        end = bridge.OcrLine(211,42,405,82,"","标题区域")
+        with patch.object(bridge,"run_windows_ocr",return_value=[end,part]):
+            self.assertEqual(bridge.read_header(shot),"检查窗口 标题区域")
+        for lines in ([part],[end],[part,bridge.OcrLine(211,84,405,110,"","标题区域")]):
+            with patch.object(bridge,"run_windows_ocr",return_value=lines):
+                self.assertEqual(bridge.read_header(shot),"")
+
+    def test_header_hit_test_checks_visibility_button_geometry_and_window(self):
+        win = Mock(NativeWindowHandle=7)
+        box = bridge.header_box(self._title_frame())
+        wr = (-1700,100,-100,1000)
+        button = Mock(ControlTypeName="ButtonControl",Name="Title",IsOffscreen=False,NativeWindowHandle=0)
+        button.GetParentControl.return_value = win
+        label = Mock(ControlTypeName="TextControl",Name="Title",IsOffscreen=False,NativeWindowHandle=0)
+        label.GetParentControl.return_value = button
+        with patch.object(core.auto,"ControlFromPoint",return_value=label) as hit, \
+                patch.object(core,"get_rect_tuple",return_value=(-1290,167,-1090,207)) as rect:
+            self.assertEqual(self.runner._header_control(win,wr,box),"Title")
+            hit.assert_called_once_with(-1265,186)
+            label.GetParentControl.return_value = win
+            self.assertEqual(self.runner._header_control(win,wr,box),"Title")
+            label.GetParentControl.return_value = button
+            label.IsOffscreen = True
+            self.assertEqual(self.runner._header_control(win,wr,box),"")
+            label.IsOffscreen = False
+            button.GetParentControl.return_value = Mock(NativeWindowHandle=8,GetParentControl=Mock(return_value=None))
+            self.assertEqual(self.runner._header_control(win,wr,box),"")
+            button.GetParentControl.return_value = win
+            for other in [(-1670,167,-1520,207),(-1290,310,-1090,360)]:
+                rect.return_value = other
+                self.assertEqual(self.runner._header_control(win,wr,box),"")
+
+    def test_title_control_overrides_ocr_not_a_different_conversation(self):
+        title = "检查窗口标题区域"
+        self.runner._selected_title, self.runner._thread_id = title, "t"
+        self.runner._selected_home = self.home
+        local = bridge.LocalCodexProject("p","A",0,threads=[bridge.LocalCodexThread("t",title)])
+        shot = self._title_frame()
+        win = Mock(NativeWindowHandle=0)
+        with patch.object(self.runner,"_foreground",return_value=True), \
+                patch.object(core,"get_rect_tuple",return_value=(0,0,1600,900)), \
+                patch.object(core,"load_codex_local_projects",return_value=[local]), \
+                patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
+                patch.object(core.ImageGrab,"grab",side_effect=lambda bbox,**kw:shot.crop(bbox)) as capture, \
+                patch.object(self.runner,"_header_control",return_value=title) as control, \
+                patch.object(core,"read_header",return_value=title+"丷") as ocr:
+            self.assertTrue(self.runner._verify_destination(win,"A"))
+            ocr.assert_not_called()
+            control.return_value = title[:-1]+"甲"
+            ocr.return_value = title
+            self.assertFalse(self.runner._verify_destination(win,"A"))
+            self.assertIn("标题控件",self.runner._target_issue)
+            self.assertNotIn(title[:-1],self.runner._target_issue)
+            ocr.assert_not_called()
+            control.return_value = ""
+            self.assertTrue(self.runner._verify_destination(win,"A"))
+            for wrong in (title[:-1],title+"丷",title[:-1]+"乙",""):
+                ocr.return_value = wrong
+                self.assertFalse(self.runner._verify_destination(win,"A"))
+            ocr.return_value = title
+            capture.side_effect = lambda bbox,**kw:Image.new("RGB",shot.crop(bbox).size)
+            self.assertFalse(self.runner._verify_destination(win,"A"))
+            self.assertIn("变化",self.runner._target_issue)
+            local.threads.append(bridge.LocalCodexThread("dup",title+"副本"))
+            self.assertFalse(self.runner._verify_destination(win,"A"))
+            self.assertIn("不唯一",self.runner._target_issue)
+
+    def test_title_rechecked_before_paste_and_before_submit(self):
+        title = "检查窗口标题区域"
+        self.runner._selected_title, self.runner._thread_id = title, "t"
+        self.runner._selected_home = self.home
+        self.runner._dispatch_guard = lambda: True
+        local = bridge.LocalCodexProject("p","A",0,threads=[bridge.LocalCodexThread("t",title)])
+        shot = self._title_frame()
+        state = core.CodexUIState((0,0,1600,900),0,None,None,None,None,None,None,None,None,None,None,False)
+        state.input_rect = (400,710,1300,810)
+        win = Mock(NativeWindowHandle=0)
+        for checks, pasted, sent in [([title,"Other"],0,0),([title,title,"Other"],1,0),([title]*3,1,1)]:
+            with patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
+                    patch.object(core,"get_rect_tuple",return_value=state.window_rect), \
+                    patch.object(core,"load_codex_local_projects",return_value=[local]), \
+                    patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
+                    patch.object(core.ImageGrab,"grab",side_effect=lambda bbox,**kw:shot.crop(bbox)), \
+                    patch.object(self.runner,"_header_control",side_effect=checks), \
+                    patch.object(core,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)), \
+                    patch.object(core,"focus_window",return_value=True),patch.object(core,"scan_codex_ui",return_value=state), \
+                    patch.object(core,"read_input_text_via_clipboard",side_effect=["","test"]), \
+                    patch.object(core,"paste_text_into_focused_input") as paste,patch.object(core,"pyautogui") as ui, \
+                    patch.object(self.runner,"_wait_rollout_started",return_value=True):
+                result = self.runner._send_instruction_once(win,"test",False,core.RunConfig(target_project="A"),
+                                                            Mock(),"step",False)
+                self.assertEqual(result.status,"confirmed" if sent else "target_mismatch")
+                self.assertEqual(paste.call_count,pasted)
+                self.assertEqual(ui.press.call_count,sent)
 
     def test_divider_not_code_block_or_body(self):
         shot = Image.new("L",(2000,1349),24)
@@ -846,6 +974,8 @@ class SchedulingTests(Sandbox):
             self.assertEqual(bridge.read_header(shot),"")
 
     def test_late_header_recovers_without_second_click(self):
+        shot = self._title_frame()
+        win = Mock(NativeWindowHandle=0)
         local = bridge.LocalCodexProject("p","A",0,threads=[bridge.LocalCodexThread("t","Title")])
         row = bridge.SidebarProject("A",(0,0,1,1),(0,0),[bridge.SidebarThread("Title",(0,0,1,1),(100,500))])
         self.runner._dispatch_guard = lambda: True
@@ -854,14 +984,16 @@ class SchedulingTests(Sandbox):
                 patch.object(core,"load_codex_local_projects",return_value=[local]), \
                 patch.object(self.runner,"_locate_project_in_sidebar",return_value=(row,local,"",[])) as locate, \
                 patch.object(core,"get_rect_tuple",return_value=(0,0,1600,900)), \
-                patch.object(core,"locate_composer_visually",return_value=(None,Mock())), \
+                patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
+                patch.object(self.runner,"_header_control",return_value=""), \
+                patch.object(core.ImageGrab,"grab",side_effect=lambda bbox,**kw:shot.crop(bbox)), \
                 patch.object(core,"read_header",side_effect=["Wrong","Title","Title"]):
-            self.assertEqual(self.runner._prepare_destination(Mock(),"A","Title",self.home,False,lambda:"","t"),"")
+            self.assertEqual(self.runner._prepare_destination(win,"A","Title",self.home,False,lambda:"","t"),"")
             locate.assert_called_once()
             focus.assert_called_once()
             ui.click.assert_called_once_with(100,500)
             local.threads[0].thread_id = "replaced"
-            self.assertFalse(self.runner._verify_destination(Mock(),"A"))
+            self.assertFalse(self.runner._verify_destination(win,"A"))
             self.assertIn("ID",self.runner._target_issue)
 
     def test_preflight_never_recovers_by_changing_target_or_recreating_chat(self):

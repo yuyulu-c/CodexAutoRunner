@@ -67,11 +67,13 @@ from relayshift_bridge import (
     find_earliest_recovery,
     find_new_chat_button_via_ocr,
     get_codex_work_status,
+    header_box,
     load_codex_local_projects,
     match_keyword,
     normalize_ocr_text,
     project_key,
     matches_unique_title,
+    title_key,
     read_header,
     rollout_confirms_prompt,
     run_windows_ocr,
@@ -2673,6 +2675,39 @@ class CodexAutomationRunner:
         hwnd = win.NativeWindowHandle
         return bool(hwnd and ctypes.windll.user32.GetForegroundWindow() == hwnd)
 
+    @staticmethod
+    def _header_control(win, wr, box) -> str:
+        """Hit-test the visible title. Never search the tree for the desired text."""
+        left, top, right, bottom = box
+        height = bottom - top
+        x = wr[0] + left + min(height // 3, (right - left) // 2)
+        y = wr[1] + (top + bottom) // 2
+        try:
+            ctrl = auto.ControlFromPoint(x, y)
+            label = button = ""
+            for _ in range(24):
+                if ctrl is None:
+                    break
+                if ctrl.NativeWindowHandle and ctrl.NativeWindowHandle == win.NativeWindowHandle:
+                    return button or label
+                if not button and ctrl.ControlTypeName in ("TextControl", "ButtonControl"):
+                    x1, y1, x2, y2 = get_rect_tuple(ctrl)
+                    if (ctrl.IsOffscreen or not (x1 <= x < x2 and y1 <= y < y2)
+                            or not (wr[0] <= x1 and x2 <= wr[2] and y2 - y1 <= height * 1.6)
+                            or abs(x1 - (wr[0] + left)) > height * 0.65
+                            or abs((y1 + y2) // 2 - y) > height * 0.35):
+                        return ""
+                    # Ignore short fragments and whole-toolbar accessibility names.
+                    if wr[0] + right - height * 0.2 <= x2 <= wr[0] + right + height * 1.6:
+                        if ctrl.ControlTypeName == "TextControl":
+                            label = (ctrl.Name or "").strip()
+                        else:
+                            button = label or (ctrl.Name or "").strip()
+                ctrl = ctrl.GetParentControl()
+        except Exception:
+            pass  # Some Electron builds expose only a window, not the title button.
+        return ""
+
     def _verify_destination(self, win: auto.Control, project: str) -> bool:
         if not project or not self._foreground(win):
             return self._target_failed("目标窗口不在前台或缺少项目")
@@ -2681,19 +2716,40 @@ class CodexAutomationRunner:
         if shot is None:
             return self._target_failed("未能获取目标窗口画面")
         if self._selected_title:
+            dpi = getattr(ctypes.windll.user32, "GetDpiForWindow", lambda _: 0)(win.NativeWindowHandle)
+            box = header_box(shot, dpi)
+            if not box:
+                return self._target_failed("未定位到侧栏分界或主区左上角标题，无法核实会话")
+            control = self._header_control(win, wr, box)
             try:
-                header = read_header(shot)
+                header = control or read_header(shot, box)
             except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError):
                 return self._target_failed("顶部标题 OCR 读取失败")
             if not header:
-                return self._target_failed("未识别到顶部会话标题")
+                return self._target_failed("未获取到完整的单行会话标题（无标题控件，局部 OCR 为空或缺字）")
             projects = load_codex_local_projects(self._selected_home)
             thread = continuation_thread(projects, project, self._selected_title)
             if not thread or thread.thread_id != self._thread_id or thread.title != self._selected_title:
                 return self._target_failed("本地项目与会话 ID 未匹配")
             titles = [t.title for p in projects for t in p.threads]
-            if not matches_unique_title(header, self._selected_title, titles):
-                return self._target_failed("顶部标题与目标会话不匹配或不唯一")
+            if not matches_unique_title(self._selected_title, self._selected_title, titles):
+                return self._target_failed("本地会话标题不唯一")
+            if (not matches_unique_title(header, self._selected_title, titles)
+                    or (control and project_key(control) != project_key(self._selected_title))):
+                source = "标题控件" if control else "标题局部 OCR"
+                return self._target_failed(
+                    f"{source}与目标会话不符（识别 {len(title_key(header))} 字，"
+                    f"目标 {len(title_key(self._selected_title))} 字）")
+            # The user may switch chats in the same HWND while Windows OCR runs.
+            x1, y1, x2, y2 = box
+            area = (x1, y1, min(shot.width, x2 + (y2-y1) // 4), y2)
+            try:
+                current = ImageGrab.grab(bbox=(wr[0]+x1, wr[1]+y1, wr[0]+area[2], wr[1]+y2),
+                                         all_screens=True)
+            except OSError:
+                return self._target_failed("无法复核标题区域")
+            if not np.array_equal(np.asarray(current), np.asarray(shot.crop(area))):
+                return self._target_failed("识别期间顶部会话标题画面已变化")
         else:
             projects = load_codex_local_projects(self._selected_home)
             if sum(project_key(p.name) == project_key(project) for p in projects) != 1:
