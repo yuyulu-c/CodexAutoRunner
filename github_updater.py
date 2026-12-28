@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "2.0.6"
+APP_VERSION = "2.0.7"
 DEFAULT_GITHUB_REPO = "yuyulu-c/CodexAutoRunner"
 PRESERVE_USER_FILES = {"config.json", "accounts_store.json", "run.log", "codex_inspect_debug.png",
                        "auth.json", "runtime_instances.json", "config.toml", "_autostart_once"}

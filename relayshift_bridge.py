@@ -1142,11 +1142,18 @@ def ocr_check_card_for_quota_banner(
     if r - l < 80 or b - t < 24:
         return None
     try:
-        lines = run_windows_ocr(window_shot.crop((l, t, r, b)))
+        card = window_shot.crop((l + 3, t + 4, r - 3, b))
+        if card.width < 800:
+            card = card.resize((card.width * 2, card.height * 2), Image.Resampling.LANCZOS)
+        lines = run_windows_ocr(card)
     except Exception:
         return None
     joined = " ".join(ln.clean_text for ln in lines if ln.clean_text)
     low = joined.lower()
+    compact = re.sub(r"\s+", "", low)
+    if (re.search(r"[已己]用完", compact) and "重置" in compact
+            and ("新聊天" in compact or "添加额度" in compact)):
+        return "使用额度已用完"
     for kw in (
         "使用额度已用完",
         "额度已用完",
@@ -1156,8 +1163,8 @@ def ocr_check_card_for_quota_banner(
         "request more usage",
         "reached your usage limit",
     ):
-        if kw in low:
-            return joined[:80]
+        if kw in low or kw in compact:
+            return kw
     return None
 
 
@@ -1476,60 +1483,179 @@ def read_header(window_shot: Image.Image, box=None) -> str:
     return " ".join(ln.clean_text for ln in lines)
 
 
-def _compact_sidebar_lines(shot, width, bar, names, titles):
-    """Read the whole list for structure, then the text column without folder icons."""
+def _sidebar_bands(shot, width, bar, start):
+    """Find ink rows even when the full-panel OCR drops a short label entirely."""
+    panel = np.asarray(shot.crop((0, 0, width - round(0.6 * bar), shot.height)).convert("L"), dtype=np.int16)
+    contrast = np.abs(panel - np.median(panel))
+    ink = contrast > 40
+    ys = np.flatnonzero(ink[:, round(1.04 * bar):].any(axis=1))
+    if not ys.size:
+        return
+    for group in np.split(ys, np.flatnonzero(np.diff(ys) > round(0.10 * bar)) + 1):
+        y1, y2 = int(group[0]), int(group[-1]) + 1
+        if y1 <= start or not 0.23 * bar <= y2 - y1 <= 0.63 * bar:
+            continue
+        xs = np.flatnonzero(ink[y1:y2].any(axis=0))
+        band = OcrLine(int(xs[0]), y1, int(xs[-1]) + 1, y2, "", "")
+        if (0.25 * bar <= band.x1 <= 0.7 * bar and 0.6 * bar <= band.x2 - band.x1 <= 2.4 * bar
+                and contrast[y1:y2].max() < 145):
+            # WinRT often discards an isolated two-character heading. Give it
+            # more context by repeating the same pixels, never a guessed label.
+            glyphs = shot.crop((band.x1, y1, band.x2, y2))
+            tile = glyphs.resize((round(20 * glyphs.width / glyphs.height), 20), Image.Resampling.BICUBIC)
+            repeated = Image.new("RGB", (3 * tile.width + 8, 20), "white")
+            for j in range(3):
+                repeated.paste(tile, (j * (tile.width + 4), 0))
+            yield band, repeated
+            continue
+        if xs[0] > 1.6 * bar or (xs[0] < bar and ink[y1:y2, bar:round(1.06 * bar)].any()):
+            continue  # Not a folder icon separated from its label, nor an indented row.
+        yield band, None
+
+
+def _read_sidebar_tiles(tiles):
+    # Keep the source row index across scales and OCR omissions. A missing
+    # recognition must never move the next title into a different project.
+    results = {}
+    off = 0
+    while off < len(tiles):
+        # Pack the smaller variants together to limit WinRT process launches.
+        pitch = 120 if any(t.height > 24 for _, t in tiles[off:off+60]) else 60
+        batch = tiles[off:off + 3600 // pitch]
+        off += len(batch)
+        canvas = Image.new("RGB", (max(tile.width for _, tile in batch)+80, pitch*len(batch)), "white")
+        for j, (_, tile) in enumerate(batch):
+            canvas.paste(tile, (40, pitch*j + pitch//2 - tile.height//2))
+        readings = {}
+        for ln in run_windows_ocr(canvas):
+            if ln.clean_text and abs(ln.cy % pitch - pitch//2) <= pitch//4:
+                readings.setdefault(ln.cy // pitch, []).append(ln)
+        for j, (idx, tile) in enumerate(batch):
+            pieces = sorted(readings.get(j, []), key=lambda l: l.x1)
+            tolerance = min(15, round(0.38 * tile.height))
+            if pieces and pieces[0].x1 <= 40 + tolerance and pieces[-1].x2 >= tile.width + 40 - tolerance:
+                text = normalize_ocr_text(" ".join(l.clean_text for l in pieces))
+                results.setdefault(idx, []).append(text)
+    return results
+
+
+def _compact_sidebar_lines(shot, width, bar, names, titles, light=False):
+    """Read the panel for structure and the text column for exact DB matches."""
     height = shot.height
-    scale = min(3, max(1, 3600 // height))
-    panel = shot.crop((0, 0, width, height)).resize((width * scale, height * scale),
+    scale = min(3 if bar <= 34 else max(1, 78 / bar), 3600 / height)
+    panel = shot.crop((0, 0, width, height)).resize((round(width * scale), round(height * scale)),
                                                    Image.Resampling.LANCZOS)
     lines = [OcrLine(round(l.x1/scale), round(l.y1/scale), round(l.x2/scale), round(l.y2/scale),
                      l.raw_text, l.clean_text) for l in run_windows_ocr(panel) if l.x2 <= panel.width]
-    # Keep section labels in the full-width pass. Index tiles by the original
-    # row, not recognition order: Windows OCR can omit an entire short label.
-    sections = {"项目", "projects", "project", "置顶", "pinned"}
-    start = min((l.cy for l in lines if l.clean_text.casefold() in sections), default=4*bar)
-    rows = []
+    sections = {"项目", "projects", "project", "置顶", "pinned", "最近", "recent", "recents"}
+    start = 4 * bar
+    end = _recent_boundary(shot, lines, width, bar) or height
+    headings = []
+    tiles, alternatives = [], []
+    if light:
+        for band, label in _sidebar_bands(shot, width, bar, start):
+            same = [ln for ln in lines if abs(ln.cy - band.cy) < 0.34 * bar and ln.x1 <= 1.9 * bar]
+            if label is not None and not any(ln.clean_text.casefold() in sections for ln in same):
+                headings.append(band)
+                alternatives.append((-len(headings), label))
+            elif not same and band.cy < end:
+                lines.append(band)
+        lines.sort(key=lambda ln: (ln.cy, ln.x1))
+
+    row_indices = []
     for idx, line in enumerate(lines):
-        if line.cy <= start or line.clean_text.casefold() in sections or line.x1 > 1.9 * bar:
+        if not start < line.cy < end or line.clean_text.casefold() in sections or line.x1 > 1.9 * bar:
             continue
+        row_indices.append(idx)
         radius = round(0.38 * bar)
         crop = shot.crop((bar, line.cy-radius, width-round(0.6*bar), line.cy+radius))
         tile = _text_tile(crop, trim_sides=True)
         if tile is not None:
-            rows.append((idx, tile))
+            tiles.append((idx, tile))
+        if light:
+            # On white backgrounds enlarging antialiased strokes can merge
+            # distinct glyphs. Also read the original colours at text sizes.
+            gray = np.asarray(crop.convert("L"), dtype=np.int16)
+            ys, xs = np.nonzero(np.abs(gray - np.median(gray)) > 50)
+            if not ys.size or ys.max() - ys.min() < 5:
+                continue
+            glyphs = crop.crop((xs.min(), ys.min(), xs.max()+1, ys.max()+1))
+            for size in (24, 16):
+                w = round(size * glyphs.width / glyphs.height)
+                if 1 <= w <= 2400:
+                    alternatives.append((idx, glyphs.resize((w, size), Image.Resampling.BICUBIC)))
+            # A compressed digit can look like a narrow letter. Widen short
+            # labels for a separate reading; never substitute one for the other.
+            width_scale = 25 if glyphs.width <= 5 * glyphs.height else 20
+            w = max(1, round(width_scale * glyphs.width / glyphs.height))
+            if w <= 2400:
+                alternatives.append((idx, glyphs.resize((w, 20), Image.Resampling.BICUBIC)))
 
     known = {}
     for name in names:
         known.setdefault("".join(project_key(name).split()), set()).add(name)
     title_keys = {project_key(t) for t in titles}
-    for off in range(0, len(rows), 20):
-        batch = rows[off:off+20]
-        canvas = Image.new("RGB", (max(tile.width for _, tile in batch)+80, 120*len(batch)), "white")
-        for j, (_, tile) in enumerate(batch):
-            canvas.paste(tile, (40, 120*j+40))
-        readings = {}
-        for ln in run_windows_ocr(canvas):
-            if ln.clean_text and abs(ln.cy % 120 - 60) <= 25:
-                readings.setdefault(ln.cy // 120, []).append(ln)
-        for j, (idx, tile) in enumerate(batch):
-            line = lines[idx]
-            pieces = sorted(readings.get(j, []), key=lambda l: l.x1)
-            text = ""
-            if pieces and pieces[0].x1 <= 55 and pieces[-1].x2 >= tile.width+25:
-                text = normalize_ocr_text(" ".join(l.clean_text for l in pieces))
-            # Resolve only whitespace introduced by OCR, never l -> 1 or a prefix.
-            original = normalize_ocr_text(line.raw_text, strip_icon_prefix=line.x1 < bar)
-            matches = set()
-            for candidate in (line.clean_text, original, text):
-                if candidate:
-                    matches.update(known.get("".join(project_key(candidate).split()), ()))
-            if len(matches) > 1:
-                line.raw_text = line.clean_text = ""  # Require a visible UIA control.
-            elif matches:
-                line.raw_text = line.clean_text = next(iter(matches))
-            elif text and project_key(line.clean_text) not in title_keys:
-                line.raw_text = line.clean_text = text
+    readings = _read_sidebar_tiles(tiles + alternatives)
+    for idx in row_indices:
+        variants = readings.get(idx, [])
+        line = lines[idx]
+        original = normalize_ocr_text(line.raw_text, strip_icon_prefix=line.x1 < bar)
+        matches = set()
+        exact_titles = {}
+        for candidate in (line.clean_text, original, *variants):
+            key = project_key(candidate)
+            matches.update(known.get("".join(key.split()), ()))
+            if key in title_keys:
+                exact_titles[key] = candidate
+        # Resolve only whitespace introduced by OCR, never l -> 1 or a prefix.
+        if len(matches) > 1 or len(exact_titles) > 1 or (matches and exact_titles):
+            line.raw_text = line.clean_text = ""  # Require a visible UIA control.
+        elif matches:
+            line.raw_text = line.clean_text = next(iter(matches))
+        elif exact_titles:
+            line.raw_text = line.clean_text = next(iter(exact_titles.values()))
+        elif variants and line.clean_text:
+            line.raw_text = line.clean_text = variants[0]
+    for i, band in enumerate(headings, 1):
+        labels = {s for s in ("置顶", "项目", "最近") if s * 3 in readings.get(-i, [])}
+        if len(labels) == 1:
+            band.raw_text = band.clean_text = labels.pop()
+            lines = [ln for ln in lines if abs(ln.cy - band.cy) >= 0.34 * bar]
+            lines.append(band)
+    lines.sort(key=lambda ln: (ln.cy, ln.x1))
     return lines
+
+
+def _recent_boundary(shot, lines, width, bar):
+    labels = [ln.y1 for ln in lines if ln.clean_text.casefold() in ("最近", "recent", "recents")
+              and (not bar or ln.x1 < 0.8 * bar)]
+    if labels:
+        return min(labels)
+    if not bar or width < 3 * bar:
+        return None
+    # Windows OCR often drops the faint two-character heading in light mode.
+    # A muted, short heading followed by a run of unindented rows is only
+    # an exclusion boundary: never use this heuristic to authorize a click.
+    if any(l.clean_text.casefold() in ("置顶", "pinned") for l in lines):
+        return None
+    start = max([5 * bar] + [l.y2 for l in lines if l.clean_text.casefold() in ("项目", "projects", "project")])
+    left = sorted((ln for ln in lines if 0.25 * bar <= ln.x1 <= 0.7 * bar and ln.cy > start),
+                  key=lambda ln: ln.cy)
+    for a, b, c in zip(left, left[1:], left[2:]):
+        if any(a.cy < l.cy < min(a.cy + 5 * bar, shot.height - 1.5 * bar)
+               and 0.8 * bar < l.x1 < 1.8 * bar for l in lines):
+            continue
+        if not (0.66 * bar < b.cy - a.cy < 1.08 * bar and 0.66 * bar < c.cy - b.cy < 1.08 * bar):
+            continue
+        y = a.cy - bar
+        band = shot.crop((0, y - bar//3, width - bar//2, y + bar//3)).convert("L")
+        gray = np.asarray(band, dtype=np.int16)
+        diff = np.abs(gray - np.median(gray))
+        cols = np.flatnonzero((diff > 40).any(axis=0))
+        if (cols.size and 0.25 * bar <= cols[0] <= 0.7 * bar and
+                0.6 * bar <= cols[-1] - cols[0] <= 2.4 * bar and diff.max() < 145):
+            return y
+    return None
 
 
 def parse_codex_sidebar_and_header(
@@ -1556,11 +1682,12 @@ def parse_codex_sidebar_and_header(
 
     # 2) 左侧边栏 OCR
     bar = _menu_height(window_shot, divider) if divider else 0
+    light = bool(bar and np.median(np.asarray(window_shot.crop((0, 0, sidebar_w, h)).convert("L"))[::8, ::8]) > 180)
     if accessible_lines is not None:
         sb_lines = accessible_lines
-    elif 22 <= bar <= 34 and sidebar_w > 3 * bar:
+    elif sidebar_w > 3 * bar and 22 <= bar <= (90 if light else 34):
         sb_lines = _compact_sidebar_lines(window_shot, sidebar_w, bar,
-                                          known_project_names or [], known_thread_titles or [])
+                                          known_project_names or [], known_thread_titles or [], light)
     else:
         # Leave OCR a small right margin, but never consume text from the chat pane.
         sidebar_crop = window_shot.crop((0, 0, sidebar_w + (20 if divider else 0), h))
@@ -1569,7 +1696,10 @@ def parse_codex_sidebar_and_header(
     projects_header_y: Optional[int] = None
     top_nav_max_y: Optional[int] = None
     pinned_y = None
-    bottom_limit_y = int(h * 0.89)
+    recent_y = _recent_boundary(window_shot, sb_lines, sidebar_w, bar)
+    bottom_limit_y = min(int(h * 0.89), recent_y or h)
+    if recent_y is not None:
+        sb_lines = [ln for ln in sb_lines if ln.cy < recent_y]
 
     for ln in sb_lines:
         txt_l = ln.clean_text.lower()
@@ -1585,7 +1715,7 @@ def parse_codex_sidebar_and_header(
     known_keys = {project_key(n) for n in known_project_names or []}
     full_pinned = pinned_y is not None and projects_header_y is not None and pinned_y < projects_header_y
     if diagnostics is not None:
-        diagnostics.update(lines=len(sb_lines), width=sidebar_w, divider=divider,
+        diagnostics.update(lines=len(sb_lines), width=sidebar_w, divider=divider, recent_y=recent_y, light=light,
                            pinned_visible=pinned_y is not None, full_pinned=full_pinned,
                            chatgpt=any(30 <= ln.cy <= 156 and ln.x1 < 125 and
                                        re.fullmatch(r"chatgpt[v∨⌄▾▼﹀]?", re.sub(r"\s+", "", ln.clean_text.casefold()))
@@ -1626,6 +1756,9 @@ def parse_codex_sidebar_and_header(
         # 侧边栏已经向下滚动，「新聊天/置顶/项目」都已滚出视口 -> 从 Codex 顶栏下方开始全量扫描
         start_y = int(h * 0.105)
 
+    if light and not projects_header_y:
+        # The fixed Dot button may OCR as a folder icon plus a notification count.
+        start_y = max(start_y, 4 * bar)
     raw_rows = [
         ln for ln in sb_lines
         if start_y < ln.cy < bottom_limit_y and ln.clean_text

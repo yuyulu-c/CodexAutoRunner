@@ -69,7 +69,6 @@ from relayshift_bridge import (
     get_codex_work_status,
     header_box,
     load_codex_local_projects,
-    match_keyword,
     normalize_ocr_text,
     project_key,
     matches_unique_title,
@@ -925,9 +924,23 @@ def locate_composer_visually_from_rgb(
         if abs(ul - cl) < align_tol and abs(ur - cr) < align_tol and 0 <= (ct - ub) <= gap_limit:
             upper_card = (origin_x + ul, origin_y + ut, origin_x + ur, origin_y + ub)
             uc_right = gray[ut:ub, ul + int((ur - ul) * 0.65):ur]
-            if uc_right.size > 0 and float(np.mean(uc_right > 220)) > 0.08:
+            if bg_gray < 160 and uc_right.size > 0 and float(np.mean(uc_right > 220)) > 0.08:
                 quota_banner_visual = True
             break
+
+    # In light mode the shadows of two adjacent cards can form one contour.
+    # The dark action pill locates a candidate banner; only OCR can confirm it.
+    if bg_gray >= 180 and ch > cw * 0.22:
+        mid = ct + ch // 2
+        right = gray[ct:mid, cl + int(cw * 0.68):cr]
+        pills, _ = cv2.findContours((right < 90).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for pill in pills:
+            _, py, pw, ph = cv2.boundingRect(pill)
+            if (0.07 * cw <= pw <= 0.23 * cw and 0.03 * cw <= ph <= 0.085 * cw
+                    and cv2.contourArea(pill) > 0.5 * pw * ph and py + ph < mid - ct):
+                upper_card = (origin_x + cl, origin_y + ct, origin_x + cr, origin_y + mid)
+                ct, ch = mid, cb - mid
+                break
 
     toolbar_reserve = max(36, min(140, int(cw * 0.075)))
     # 从底部工具栏上方反推文字输入行：兼容普通单行/多行输入框，也避开「新聊天」输入框顶部的“此计算机 | 项目名”抬头条
@@ -1653,7 +1666,7 @@ def save_inspect_debug_image(
             if p.name == "__scrolled_partial__":
                 continue
             pl, pt, pr, pb = p.rect
-            is_target = bool(highlight_project and match_keyword(p.name, highlight_project))
+            is_target = bool(highlight_project and project_key(p.name) == project_key(highlight_project))
             color = (192, 132, 252) if is_target else (96, 165, 250)
             draw.rectangle([pl - wl - 4, pt - wt - 3, pr - wl + 4, pb - wt + 3], outline=color, width=3 if is_target else 1)
 
@@ -2230,18 +2243,24 @@ class CodexAutomationRunner:
         _, shot = locate_composer_visually(wr)
         if shot is None or not self._foreground(win):
             return False
-        names = [p.name for p in load_codex_local_projects(home)]
+        local = load_codex_local_projects(home)
+        names = [p.name for p in local]
         if not names:
             return False
         info = {}
-        _, projects = parse_codex_sidebar_and_header(shot, wr[0], wr[1], names, sidebar_only=True, diagnostics=info)
+        _, projects = parse_codex_sidebar_and_header(
+            shot, wr[0], wr[1], names, sidebar_only=True, diagnostics=info,
+            known_thread_titles=[t.title for p in local for t in p.threads])
         if info.get("chatgpt"):
             return False
         keys = {project_key(name) for name in names}
         ready = any(project_key(p.name) in keys for p in projects)
         if not ready:
             rows = self._sidebar_controls(win, wr, info["width"], names, [])
-            ready = any(project_key(row.clean_text) in keys for row in rows)
+            ready = any(project_key(row.clean_text) in keys and row.cy < (info.get("recent_y") or shot.height)
+                        for row in rows)
+        # A window scrolled into Recents is ready for upward navigation, not for sending.
+        ready = ready or bool(info.get("divider") and info.get("recent_y"))
         return ready and self._foreground(win) and get_rect_tuple(win) == wr
 
     def _ensure_codex_open(
@@ -2324,7 +2343,7 @@ class CodexAutomationRunner:
 
     def _sidebar_controls(self, win, wr, width, names, titles):
         """Fallback for OCR misses. Use only visible named controls inside this window's sidebar."""
-        valid = {project_key(n) for n in [*names, *titles, "置顶", "项目", "Pinned", "Projects"]}
+        valid = {project_key(n) for n in [*names, *titles, "置顶", "项目", "最近", "Pinned", "Projects", "Recent", "Recents"]}
         left, top, _, bottom = wr
         rows = {}
         deadline = time.monotonic() + 1.5
@@ -2387,6 +2406,7 @@ class CodexAutomationRunner:
         anchor_seen = False
         empty_scans = 0
         scans = 0
+        recent_frames = ambiguous_frames = control_frames = 0
         # Windows wheel delta is 120 per detent. Keep adjacent pages overlapping.
         step = 120 if wr[3] - wr[1] < 900 else 240
         x = wr[0] + min(150, int((wr[2] - wr[0]) * 0.10))
@@ -2418,13 +2438,26 @@ class CodexAutomationRunner:
                 # Seeing *another* known folder says nothing about the target.
                 # Resolve the current screen through UIA before moving the wheel.
                 detected = target_rows(projects, desired)
+                recent_frames += int(bool(info.get("recent_y")))
+                ambiguous_frames += int(len(detected) > 1)
                 if prefer_controls or len(detected) != 1 or not detected[0].threads:
                     controls = self._sidebar_controls(win, wr, info.get("width", int(shot.width*0.22)), known_names, titles)
+                    if info.get("recent_y"):
+                        controls = [ln for ln in controls if ln.cy < info["recent_y"]]
                     if controls:
+                        control_frames += 1
                         accessible_info = {}
                         _, accessible = parse_codex_sidebar_and_header(
                             shot, wr[0], wr[1], known_project_names=known_names, sidebar_only=True,
                             pinned_only=bool(pinned_title), accessible_lines=controls, diagnostics=accessible_info)
+                        if accessible_info.get("recent_y") and not info.get("recent_y"):
+                            info["recent_y"] = accessible_info["recent_y"]
+                            recent_frames += 1
+                            cutoff = wr[1] + info["recent_y"]
+                            projects = [p for p in projects if p.center[1] < cutoff]
+                            for row in projects:
+                                row.threads = [t for t in row.threads if t.center[1] < cutoff]
+                            detected = target_rows(projects, desired)
                         candidates = target_rows(accessible, desired)
                         if len(candidates) == 1 and (not detected or candidates[0].threads):
                             projects = accessible
@@ -2435,7 +2468,7 @@ class CodexAutomationRunner:
                         has_known = has_known or accessible_info["known"] or accessible_info["section"]
                 if not self._foreground(win) or get_rect_tuple(win) != wr or self._is_stopped():
                     return None, target_local, "", []
-                if has_known or info.get("section"):
+                if has_known or info.get("section") or info.get("recent_y"):
                     anchor_seen = True
                     empty_scans = 0
                 else:
@@ -2485,13 +2518,20 @@ class CodexAutomationRunner:
                 previous = signature
                 if not self._foreground(win) or get_rect_tuple(win) != wr or self._is_stopped():
                     return None, target_local, "", []
-                pyautogui.moveTo(x, y)
-                pyautogui.scroll(direction * (120 if wanted_title else step))
+                wheel_y = y
+                if info.get("recent_y"):
+                    wheel_y = min(y, wr[1] + max(int(shot.height * 0.22), int(info["recent_y"] * 0.8)))
+                wheel_x = min(x, wr[0] + int(info.get("width", shot.width * 0.22) * 0.72))
+                pyautogui.moveTo(wheel_x, wheel_y)
+                small_step = wanted_title or info.get("light") or info.get("recent_y")
+                pyautogui.scroll(direction * (120 if small_step else step))
                 self._sleep(0.4)
         if not anchor_seen:
             self.log(f"侧栏扫描 {scans} 帧，未识别到任何已知项目或项目区，请检查 Dot、侧栏及窗口遮挡。", "WARN")
         else:
-            self.log(f"已识别侧栏，扫描 {scans} 帧仍未找到目标行，请检查折叠、置顶或会话是否仍存在。", "WARN")
+            self.log(f"已识别侧栏，扫描 {scans} 帧仍未找到目标行（侧栏宽 {info.get('width', 0)}，"
+                     f"最近区 {recent_frames} 帧，目标重复 {ambiguous_frames} 帧，可用控件 {control_frames} 帧），"
+                     "请检查折叠、置顶或会话是否仍存在。", "WARN")
         return None, target_local, "", projects
 
     def _create_new_chat_in_project(
@@ -3216,6 +3256,7 @@ class CodexAutomationRunner:
                         origin_x=wr[0],
                         origin_y=wr[1],
                         known_project_names=known_names or None,
+                        known_thread_titles=[t.title for p in local_projects for t in p.threads],
                     )
                     self.log("已检查当前会话标题 (OCR)。", "INFO")
                 except Exception as exc:

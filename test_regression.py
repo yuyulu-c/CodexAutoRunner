@@ -1087,6 +1087,154 @@ class SchedulingTests(Sandbox):
         for competing in ("testl","test 1"):
             self.assertNotIn("test1",[row.name for row in parse(["test","test1",competing])])
 
+    @staticmethod
+    def _light_sidebar():
+        shot = Image.new("RGB",(2560,1530),"white")
+        shot.paste((249,)*3,(0,0,360,1530))
+        shot.paste((249,)*3,(0,0,2560,53))
+        return shot
+
+    def test_light_sidebar_recovers_omitted_row_and_rejects_competing_readings(self):
+        shot = self._light_sidebar()
+        scale = 78/53
+        first = []
+        for x,y,label in [(24,778,"项目"),(25,828,""),(60,876,"错字"),(25,935,"test"),(60,982,"其他")]:
+            if x == 25:
+                shot.paste((52,)*3,(25,y-9,46,y+9))
+            shot.paste((52,)*3,(60,y-9,118,y+9))
+            if label:
+                first.append(bridge.OcrLine(round(x*scale),round((y-9)*scale),round(118*scale),
+                                            round((y+9)*scale),label,label))
+        def parse(names):
+            with patch.object(bridge,"run_windows_ocr",return_value=first) as ocr, \
+                    patch.object(bridge,"_read_sidebar_tiles",return_value={
+                        1:["testl","test 1"],2:["错字","完整标题"],3:["test"],4:["其他"]}) as tiles:
+                info = {}
+                _, rows = bridge.parse_codex_sidebar_and_header(
+                    shot,0,0,names,True,diagnostics=info,known_thread_titles=["完整标题","其他"])
+                self.assertTrue(info["light"])
+                self.assertGreater(ocr.call_args.args[0].height,shot.height)
+                self.assertEqual({im.height for idx,im in tiles.call_args.args[0] if idx == 1},{40,24,20,16})
+                return [(p.name,p.center[1],[t.title for t in p.threads]) for p in rows]
+        self.assertEqual(parse(["test1","test"]),[("test1",828,["完整标题"]),("test",935,["其他"])])
+        self.assertNotIn("test1",[p[0] for p in parse(["test1","test","testl"])])
+
+    def test_sidebar_variant_batches_keep_original_row_indices(self):
+        tiles = [(i,Image.new("L",(80,40))) for i in range(30)]
+        tiles.extend((i,Image.new("L",(80,20))) for i in range(30))
+        primary = [bridge.OcrLine(40,40,120,80,"testl","testl")]
+        alternatives = [bridge.OcrLine(40,20,120,40,"test 1","test 1"),
+                        bridge.OcrLine(40,140,120,160,"test","test")]
+        with patch.object(bridge,"run_windows_ocr",side_effect=[primary,alternatives]) as ocr:
+            self.assertEqual(bridge._read_sidebar_tiles(tiles),{0:["testl","test 1"],2:["test"]})
+            self.assertEqual([call.args[0].height for call in ocr.call_args_list],[3600,1800])
+
+    def test_muted_section_recovery_requires_agreement(self):
+        shot = self._light_sidebar()
+        for y in (460,778):
+            shot.paste((144,)*3,(24,y-10,68,y+10))
+        for heading,expected in [("置顶置顶置顶",True),("置顶顶顶",False)]:
+            with patch.object(bridge,"run_windows_ocr",return_value=[]), \
+                    patch.object(bridge,"_read_sidebar_tiles",return_value={
+                        -1:[heading],-2:["项目项目项目"]}) as tiles:
+                info = {}
+                bridge.parse_codex_sidebar_and_header(shot,0,0,["test"],True,diagnostics=info)
+                self.assertEqual(info["full_pinned"],expected)
+                self.assertTrue(info["section"])
+                self.assertEqual([(i,t.size) for i,t in tiles.call_args.args[0]],[(-1,(140,20)),(-2,(140,20))])
+        child = bridge.OcrLine(60,580,130,600,"最近","最近")
+        self.assertIsNone(bridge._recent_boundary(shot,[child],360,53))
+
+    def test_recent_explicit_or_faint_heading_never_part_of_project(self):
+        shot = self._light_sidebar()
+        shot.paste((144,)*3,(24,778,68,798))
+        lines = [bridge.OcrLine(x,y-10,154,y+10,n,n) for x,y,n in
+                 [(25,661,"A"),(60,708,"Current"),(24,840,"test1"),(24,886,"Wanted"),
+                  (24,933,"Other"),(60,1495,"Footer")]]
+        for label in ("最近","Recent","Recents",""):
+            headings = [bridge.OcrLine(24,778,68,798,label,label)] if label else []
+            info = {}
+            _, rows = bridge.parse_codex_sidebar_and_header(
+                shot,0,0,["A","test1"],True,accessible_lines=lines+headings,diagnostics=info)
+            self.assertTrue(775 <= info["recent_y"] <= 790)
+            self.assertEqual([(p.name,[t.title for t in p.threads]) for p in rows],[("A",["Current"])])
+        pins = [bridge.OcrLine(24,450,68,470,"置顶","置顶")]
+        self.assertIsNone(bridge._recent_boundary(shot,pins+lines,360,53))
+
+    def test_other_chat_to_offscreen_light_project_and_header_check(self):
+        shot = self._light_sidebar()
+        wr = (0,0,*shot.size)
+        projects = [bridge.LocalCodexProject(n,n,0,threads=[bridge.LocalCodexThread(n,t)])
+                    for n,t in [("test","Other"),("test1","Wanted")]]
+        lines = [bridge.OcrLine(24,y,160,y+20,n,n) for y,n in [(840,"test1"),(886,"Wanted")]]
+        def page(frame,x,y,**kw):
+            info = kw["diagnostics"]
+            info.update(light=True,divider=360,width=360,known=True)
+            if not pages:
+                info["recent_y"] = 787
+                pages.append("recent")
+                return "", []
+            pages.append("project")
+            return "", [bridge.SidebarProject("test1",(25,818,104,838),(108,828),
+                        [bridge.SidebarThread("Wanted",(60,866,260,886),(160,876))]),
+                        bridge.SidebarProject("test",(25,925,100,945),(108,935),
+                        [bridge.SidebarThread("Other",(60,972,260,992),(160,982))])]
+        self.runner._dispatch_guard = lambda: True
+        for after in ("Other","Wanted"):
+            pages = []
+            with patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
+                    patch.object(core,"focus_window",return_value=True),patch.object(core,"get_rect_tuple",return_value=wr), \
+                    patch.object(core,"pyautogui") as ui,patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
+                    patch.object(self.runner,"_sidebar_controls",return_value=lines), \
+                    patch.object(core,"parse_codex_sidebar_and_header",side_effect=page), \
+                    patch.object(core,"header_box",return_value=(390,65,520,110)), \
+                    patch.object(self.runner,"_header_control",side_effect=lambda *a: after if ui.click.called else "Other"), \
+                    patch.object(core.ImageGrab,"grab",side_effect=lambda bbox,**kw:shot.crop(bbox)), \
+                    patch.object(core,"load_codex_local_projects",return_value=projects):
+                ok = self.runner._select_project_in_codex(Mock(NativeWindowHandle=0),"test1","Wanted")
+                self.assertEqual(ok,after=="Wanted")
+                self.assertEqual(pages,["recent","project"])
+                ui.scroll.assert_called_once_with(120)
+                self.assertLess(ui.moveTo.call_args.args[1],787)
+                ui.click.assert_called_once_with(160,876)
+                ui.press.assert_not_called()
+
+    def test_light_card_needs_quota_text_before_blocking_send(self):
+        shot = Image.new("RGB",(1600,1000),"white")
+        draw = ImageDraw.Draw(shot)
+        draw.rectangle((400,714,1399,989),outline=(226,)*3,width=2)
+        draw.rounded_rectangle((1240,748,1364,800),24,fill=(26,)*3)
+        wr = (10,20,1610,1020)
+        for text,blocked in [("新聊天",False),("额度重置",False),("使用度已用完 将于01:33重置 新聊天",True),
+                             ("使用额度己用完 重置 添加额度",True)]:
+            with patch.object(core.ImageGrab,"grab",return_value=shot), \
+                    patch.object(bridge,"run_windows_ocr",return_value=[Mock(clean_text=text)]):
+                vis,_ = core.locate_composer_visually(wr,check_upper_card_ocr=True)
+            self.assertEqual(vis.quota_banner_visual,blocked)
+            self.assertEqual(vis.upper_card_rect[3],vis.composer_rect[1])
+            self.assertGreater(vis.input_point[1],vis.upper_card_rect[3])
+        state = Mock(conversation_locked=False,visual=vis,quota_banner_text=None)
+        self.runner._dispatch_guard = lambda: True
+        with patch.object(core,"scan_codex_ui",return_value=state),patch.object(core,"focus_window",return_value=True), \
+                patch.object(core,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)), \
+                patch.object(self.runner,"_verify_destination",return_value=True),patch.object(core,"pyautogui") as ui, \
+                patch.object(core,"paste_text_into_focused_input") as paste:
+            result = self.runner._send_instruction_once(Mock(),"test",False,
+                core.RunConfig(target_project="A",wait_quota_banner=True),Mock(),"step",False)
+            self.assertEqual(result.status,"quota_blocked")
+            self.assertFalse(ui.mock_calls)
+            paste.assert_not_called()
+
+    def test_light_upper_card_background_not_a_quota_button(self):
+        shot = Image.new("RGB",(1600,1000),"white")
+        draw = ImageDraw.Draw(shot)
+        for y in (710,850):
+            draw.rectangle((400,y,1400,y+120),outline=(226,)*3,width=2)
+        with patch.object(core.ImageGrab,"grab",return_value=shot):
+            vis,_ = core.locate_composer_visually((0,0,*shot.size))
+        self.assertIsNotNone(vis.upper_card_rect)
+        self.assertFalse(vis.quota_banner_visual)
+
     def test_pinned_folders_and_touching_first_regular_row(self):
         shot = Image.new("RGB",(1280,764))
         labels = [(198,"置顶"),(218,"Pinned title"),(238,"Pinned folder"),(258,"Thread A"),
