@@ -1727,6 +1727,7 @@ class CodexAutomationRunner:
         self._selected_title = ""
         self._thread_id = ""
         self._selected_home: Optional[Path] = None
+        self._header_readings = {}
         self._target_issue = ""
         self._dispatch_guard: Callable[[], bool] = lambda: False
         self._last_default_launch = float("-inf")
@@ -2671,6 +2672,7 @@ class CodexAutomationRunner:
 
     def _target_failed(self, reason: str) -> bool:
         self._target_issue = reason
+        self._header_readings.clear()
         return False
 
     def _select_project_in_codex(
@@ -2735,36 +2737,65 @@ class CodexAutomationRunner:
         return bool(hwnd and ctypes.windll.user32.GetForegroundWindow() == hwnd)
 
     @staticmethod
-    def _header_control(win, wr, box) -> str:
-        """Hit-test the visible title. Never search the tree for the desired text."""
+    def _document_thread_id(ctrl) -> str:
+        # Only the application document on the title's parent chain is
+        # eligible. Never extract IDs from chat text, links or query strings.
+        for prop in (auto.PropertyId.ValueValueProperty, auto.PropertyId.LegacyIAccessibleValueProperty):
+            try:
+                value = ctrl.GetPropertyValue(prop)
+            except Exception:
+                continue
+            if not isinstance(value, str):
+                continue
+            match = re.fullmatch(
+                r"(?:app://-/(?:index\.html#/|#/)?(?:local|threads)/|codex://threads/)"
+                r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})/?", value, re.I)
+            if match:
+                return match[1].casefold()
+        return ""
+
+    @staticmethod
+    def _header_control(win, wr, box, thread_id="") -> Optional[str]:
+        """Hit-test the visible title. None indicates a contradictory active document."""
         left, top, right, bottom = box
         height = bottom - top
-        x = wr[0] + left + min(height // 3, (right - left) // 2)
         y = wr[1] + (top + bottom) // 2
-        try:
-            ctrl = auto.ControlFromPoint(x, y)
-            label = button = ""
-            for _ in range(24):
-                if ctrl is None:
-                    break
-                if ctrl.NativeWindowHandle and ctrl.NativeWindowHandle == win.NativeWindowHandle:
-                    return button or label
-                if not button and ctrl.ControlTypeName in ("TextControl", "ButtonControl"):
-                    x1, y1, x2, y2 = get_rect_tuple(ctrl)
-                    if (ctrl.IsOffscreen or not (x1 <= x < x2 and y1 <= y < y2)
-                            or not (wr[0] <= x1 and x2 <= wr[2] and y2 - y1 <= height * 1.6)
-                            or abs(x1 - (wr[0] + left)) > height * 0.65
-                            or abs((y1 + y2) // 2 - y) > height * 0.35):
-                        return ""
-                    # Ignore short fragments and whole-toolbar accessibility names.
-                    if wr[0] + right - height * 0.2 <= x2 <= wr[0] + right + height * 1.6:
-                        if ctrl.ControlTypeName == "TextControl":
-                            label = (ctrl.Name or "").strip()
-                        else:
-                            button = label or (ctrl.Name or "").strip()
-                ctrl = ctrl.GetParentControl()
-        except Exception:
-            pass  # Some Electron builds expose only a window, not the title button.
+        middle = (right - left) // 2
+        for dx in dict.fromkeys((min(height // 3, middle), middle)):
+            x = wr[0] + left + dx
+            try:
+                ctrl = auto.ControlFromPoint(x, y)
+                label = button = document = ""
+                for _ in range(24):
+                    if ctrl is None:
+                        break
+                    if ctrl.NativeWindowHandle and ctrl.NativeWindowHandle == win.NativeWindowHandle:
+                        if document and thread_id and document != thread_id.casefold():
+                            return None  # Mismatched ID must never fall through to OCR.
+                        if button or label:
+                            return button or label
+                        break
+                    kind = ctrl.ControlTypeName
+                    if kind == "DocumentControl" and not ctrl.IsOffscreen:
+                        document = CodexAutomationRunner._document_thread_id(ctrl) or document
+                    elif not button and kind in ("TextControl", "ButtonControl"):
+                        if ctrl.IsOffscreen:
+                            break
+                        x1, y1, x2, y2 = get_rect_tuple(ctrl)
+                        # Mixed scripts may be separate short children of one
+                        # named button. Skip fragments, not their parent.
+                        if (x1 <= x < x2 and y1 <= y < y2 and wr[0] <= x1 and x2 <= wr[2]
+                                and y2 - y1 <= height * 1.6
+                                and abs(x1 - (wr[0] + left)) <= height * 0.65
+                                and abs((y1 + y2) // 2 - y) <= height * 0.35
+                                and wr[0] + right - height * 0.2 <= x2 <= wr[0] + right + height * 1.6):
+                            if kind == "TextControl":
+                                label = (ctrl.Name or "").strip()
+                            else:
+                                button = label or (ctrl.Name or "").strip()
+                    ctrl = ctrl.GetParentControl()
+            except Exception:
+                continue  # Some Electron builds expose no title control.
         return ""
 
     def _verify_destination(self, win: auto.Control, project: str) -> bool:
@@ -2779,13 +2810,9 @@ class CodexAutomationRunner:
             box = header_box(shot, dpi)
             if not box:
                 return self._target_failed("未定位到侧栏分界或主区左上角标题，无法核实会话")
-            control = self._header_control(win, wr, box)
-            try:
-                header = control or read_header(shot, box)
-            except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError):
-                return self._target_failed("顶部标题 OCR 读取失败")
-            if not header:
-                return self._target_failed("未获取到完整的单行会话标题（无标题控件，局部 OCR 为空或缺字）")
+            control = self._header_control(win, wr, box, self._thread_id)
+            if control is None:
+                return self._target_failed("当前窗口的文档会话 ID 与目标不一致")
             projects = load_codex_local_projects(self._selected_home)
             thread = continuation_thread(projects, project, self._selected_title)
             if not thread or thread.thread_id != self._thread_id or thread.title != self._selected_title:
@@ -2793,6 +2820,12 @@ class CodexAutomationRunner:
             titles = [t.title for p in projects for t in p.threads]
             if not matches_unique_title(self._selected_title, self._selected_title, titles):
                 return self._target_failed("本地会话标题不唯一")
+            try:
+                header = control or read_header(shot, box, known_titles=titles, cache=self._header_readings)
+            except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError):
+                return self._target_failed("顶部标题 OCR 读取失败")
+            if not header:
+                return self._target_failed("顶部标题不可读或多尺寸识别结果冲突，无法确认会话")
             if (not matches_unique_title(header, self._selected_title, titles)
                     or (control and project_key(control) != project_key(self._selected_title))):
                 source = "标题控件" if control else "标题局部 OCR"
@@ -2825,6 +2858,7 @@ class CodexAutomationRunner:
                              binding_issue: Callable[[], str], expected_id: str = "") -> str:
         """Recover navigation only. Never put paste, submit or launch inside this retry."""
         self._selected_title = self._thread_id = self._target_issue = ""
+        self._header_readings.clear()
         self._selected_home = home
         for attempt in range(2):
             if attempt:

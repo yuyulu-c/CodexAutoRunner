@@ -840,7 +840,8 @@ class SchedulingTests(Sandbox):
                 self.assertLessEqual(abs(box[2] - (599 if literal else 575)),1)
                 def ocr(canvas):
                     # Only the title should reach OCR, independent of how it reads an arrow.
-                    self.assertEqual(canvas.height,120)
+                    self.assertGreater(canvas.height,120)
+                    self.assertEqual(canvas.height % 120,0)
                     self.assertEqual(canvas.getpixel((0,0)),(255,255,255))
                     text = title + ("v" if literal else "")
                     return [bridge.OcrLine(40,40,canvas.width-40,80,text,text)]
@@ -874,6 +875,120 @@ class SchedulingTests(Sandbox):
         for lines in ([part],[end],[part,bridge.OcrLine(211,84,405,110,"","标题区域")]):
             with patch.object(bridge,"run_windows_ocr",return_value=lines):
                 self.assertEqual(bridge.read_header(shot),"")
+
+    def test_title_ocr_batch_recovers_merged_letters_without_fuzzy_substitution(self):
+        target = "制作《Line Studio》GPT版动画"
+        wrong = target.replace("Line","山e")
+        shot = self._title_frame()
+        def recognize(canvas):
+            # The first, enlarged row is wrong. Two smaller views agree.
+            lines = []
+            for i, label in enumerate([wrong, target, target]):
+                band = canvas.crop((0,120*i,canvas.width,120*(i+1)))
+                x = core.np.flatnonzero((core.np.asarray(band.convert("L")) < 120).any(axis=0))
+                lines.append(bridge.OcrLine(int(x[0]),120*i+52,int(x[-1])+1,120*i+68,label,label))
+            return lines
+        cache = {}
+        with patch.object(bridge,"run_windows_ocr",side_effect=recognize) as ocr:
+            for _ in range(4):
+                self.assertEqual(bridge.read_header(shot,known_titles=[target],cache=cache),target)
+            self.assertEqual(ocr.call_count,1)
+            self.assertEqual(bridge.read_header(shot,known_titles=[target,wrong],cache=cache),"")
+            self.assertEqual(ocr.call_count,1)
+            shot.putpixel((425,86),(255,255,255))
+            bridge.read_header(shot,known_titles=[target],cache=cache)
+            self.assertEqual(ocr.call_count,2)
+        self.assertEqual(bridge._resolve_header([wrong]*6,[target]),wrong)
+        self.assertFalse(bridge.matches_unique_title(wrong,target,[target]))
+        self.assertEqual(bridge._resolve_header([wrong,target],[target]),"")
+        self.assertEqual(bridge._resolve_header([target]*8+[wrong],[target,wrong]),"")
+
+    def test_title_spacing_retry_only_for_unresolved_input(self):
+        shot = self._title_frame()
+        target = "分析 HTTP 和 JavaScript 日志"
+        misread = "分析 HTTP 和 JavaScHpt 日志"
+        poor = {0:[misread,misread,"分析HTIP和JavaScript日志"]}
+        with patch.object(bridge,"_read_ocr_tiles",side_effect=[poor,{0:[target,target]}]) as reader:
+            result = bridge.read_header(shot,known_titles=[target])
+            self.assertEqual(result,target)
+            self.assertEqual(reader.call_count,2)
+        for known, expected in [([target,misread],""),([misread],misread)]:
+            with patch.object(bridge,"_read_ocr_tiles",return_value={0:[misread,misread,target]}) as reader:
+                self.assertEqual(bridge.read_header(shot,known_titles=known),expected)
+                reader.assert_called_once()
+
+    def test_zoomed_separator_wins_over_unrelated_dpi(self):
+        shot = self._title_frame()
+        shot.paste((58,)*3,(389,52,1600,53))
+        for dpi in (96,120,144,192):
+            self.assertEqual(bridge.header_box(shot,dpi),(420,63,575,110))
+
+    def test_header_fragments_parent_and_active_document_must_agree(self):
+        wr = (0,0,1600,900)
+        win = Mock(NativeWindowHandle=7)
+        tid = "12345678-1234-1234-1234-123456789abc"
+        box = bridge.header_box(self._title_frame())
+        doc = Mock(ControlTypeName="DocumentControl",NativeWindowHandle=0,IsOffscreen=False)
+        doc.GetParentControl.return_value = win
+        doc.GetPropertyValue.return_value = "app://-/local/"+tid
+        button = Mock(ControlTypeName="ButtonControl",Name="混合 ABC 标题",NativeWindowHandle=0,IsOffscreen=False)
+        button.GetParentControl.return_value = doc
+        label = Mock(ControlTypeName="TextControl",Name="混合",NativeWindowHandle=0,IsOffscreen=False)
+        label.GetParentControl.return_value = button
+        def bounds(ctrl):
+            return (420,76,460,98) if ctrl is label else (409,67,612,107)
+        with patch.object(core.auto,"ControlFromPoint",return_value=label),patch.object(core,"get_rect_tuple",side_effect=bounds):
+            self.assertEqual(self.runner._header_control(win,wr,box,tid),button.Name)
+            self.assertIsNone(self.runner._header_control(win,wr,box,"other"))
+            doc.GetPropertyValue.return_value = "https://example.invalid/?next=app://-/local/"+tid
+            self.assertEqual(self.runner._document_thread_id(doc),"")
+            doc.GetPropertyValue.return_value = "app://-/index.html#/local/"+tid
+            self.assertEqual(self.runner._document_thread_id(doc),tid)
+            doc.GetParentControl.return_value = None
+            self.assertEqual(self.runner._header_control(win,wr,box,tid),"")
+
+    def test_second_title_hit_does_not_search_the_page(self):
+        win = Mock(NativeWindowHandle=7)
+        wr = (0,0,1600,900)
+        box = bridge.header_box(self._title_frame())
+        button = Mock(ControlTypeName="ButtonControl",Name="Visible",NativeWindowHandle=0,IsOffscreen=False)
+        button.GetParentControl.return_value = win
+        with patch.object(core.auto,"ControlFromPoint",side_effect=[None,button]) as probe, \
+                patch.object(core,"get_rect_tuple",return_value=(410,67,610,107)):
+            self.assertEqual(self.runner._header_control(win,wr,box),"Visible")
+            self.assertEqual([p.args for p in probe.call_args_list],[(435,86),(497,86)])
+
+    def test_bound_document_conflict_blocks_ocr_and_input(self):
+        self.runner._dispatch_guard = lambda: True
+        self.runner._selected_title, self.runner._thread_id = "Target","id"
+        shot = self._title_frame()
+        with patch.object(core,"focus_window",return_value=True),patch.object(self.runner,"_foreground",return_value=True), \
+                patch.object(core,"get_rect_tuple",return_value=(0,0,*shot.size)), \
+                patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
+                patch.object(self.runner,"_header_control",return_value=None), \
+                patch.object(core,"read_header",return_value="Target") as ocr, \
+                patch.object(core,"get_codex_work_status",return_value=bridge.CodexWorkStatus(False)), \
+                patch.object(core,"pyautogui") as ui,patch.object(core,"paste_text_into_focused_input") as paste:
+            result = self.runner._send_instruction_once(Mock(NativeWindowHandle=0),"test",False,
+                core.RunConfig(target_project="A"),Mock(),"step",False)
+            self.assertEqual(result.status,"target_mismatch")
+            self.assertIn("ID",result.detail)
+            ocr.assert_not_called()
+            paste.assert_not_called()
+            self.assertFalse(ui.mock_calls)
+
+    def test_dark_large_sidebar_has_multiscale_folder_and_thread_checks(self):
+        shot = self._title_frame()
+        shot.paste((224,)*3,(58,301,182,320))
+        shot.paste((224,)*3,(58,348,259,367))
+        scale = 78/52
+        first = [bridge.OcrLine(round(x*scale),round(y*scale),round(220*scale),round((y+18)*scale),s,s)
+                 for x,y,s in [(24,301,"d emo"),(58,348,"错误识别")]]
+        with patch.object(bridge,"run_windows_ocr",return_value=first), \
+                patch.object(bridge,"_read_ocr_tiles",return_value={0:["demo"],1:["混排ABC"]}) as read:
+            _,rows = bridge.parse_codex_sidebar_and_header(shot,0,0,["demo"],True,known_thread_titles=["混排ABC"])
+            self.assertEqual([(p.name,[t.title for t in p.threads]) for p in rows],[("demo",["混排ABC"])])
+            self.assertEqual({t.height for i,t in read.call_args.args[0] if i==1},{20,40})
 
     def test_header_hit_test_checks_visibility_button_geometry_and_window(self):
         win = Mock(NativeWindowHandle=7)
@@ -1107,7 +1222,7 @@ class SchedulingTests(Sandbox):
                                             round((y+9)*scale),label,label))
         def parse(names):
             with patch.object(bridge,"run_windows_ocr",return_value=first) as ocr, \
-                    patch.object(bridge,"_read_sidebar_tiles",return_value={
+                    patch.object(bridge,"_read_ocr_tiles",return_value={
                         1:["testl","test 1"],2:["错字","完整标题"],3:["test"],4:["其他"]}) as tiles:
                 info = {}
                 _, rows = bridge.parse_codex_sidebar_and_header(
@@ -1126,7 +1241,7 @@ class SchedulingTests(Sandbox):
         alternatives = [bridge.OcrLine(40,20,120,40,"test 1","test 1"),
                         bridge.OcrLine(40,140,120,160,"test","test")]
         with patch.object(bridge,"run_windows_ocr",side_effect=[primary,alternatives]) as ocr:
-            self.assertEqual(bridge._read_sidebar_tiles(tiles),{0:["testl","test 1"],2:["test"]})
+            self.assertEqual(bridge._read_ocr_tiles(tiles),{0:["testl","test 1"],2:["test"]})
             self.assertEqual([call.args[0].height for call in ocr.call_args_list],[3600,1800])
 
     def test_muted_section_recovery_requires_agreement(self):
@@ -1135,7 +1250,7 @@ class SchedulingTests(Sandbox):
             shot.paste((144,)*3,(24,y-10,68,y+10))
         for heading,expected in [("置顶置顶置顶",True),("置顶顶顶",False)]:
             with patch.object(bridge,"run_windows_ocr",return_value=[]), \
-                    patch.object(bridge,"_read_sidebar_tiles",return_value={
+                    patch.object(bridge,"_read_ocr_tiles",return_value={
                         -1:[heading],-2:["项目项目项目"]}) as tiles:
                 info = {}
                 bridge.parse_codex_sidebar_and_header(shot,0,0,["test"],True,diagnostics=info)

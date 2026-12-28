@@ -14,13 +14,14 @@ import re
 import sqlite3
 import subprocess
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 DEFAULT_RELAYSHIFT_DIR = str(Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Programs" / "Cockpit Tools Multi-Relay")
 DEFAULT_CLI_NAME = "cockpit-cli-bundled.exe"
@@ -1441,11 +1442,11 @@ def _menu_height(shot: Image.Image, divider: int, dpi: int = 0) -> int:
     steps = np.abs(np.diff(np.asarray(strip.convert("L"), dtype=np.int16), axis=0))
     edges = np.flatnonzero((steps >= 2).mean(axis=1) >= 0.65) + 1
     expected = round(35 * dpi / 96) if dpi else 0
-    # Application zoom and display DPI can differ. Prefer a measured 1px
-    # menu separator over the DPI estimate, not an arbitrary edge in the chat.
+    # Electron zoom can disagree with display DPI even on large windows.
+    # A full-width separator may span two pixels after display scaling.
     if len(edges) >= 2:
         for y, next_y in zip(edges, edges[1:]):
-            if 22 <= y <= 34 and next_y == y + 1:
+            if 22 <= y <= 90 and next_y <= y + 2:
                 return int(y)
     return next((int(y) for y in edges if y >= 22 and
                  (not expected or abs(y - expected) <= expected * 0.32)), expected)
@@ -1485,37 +1486,92 @@ def header_box(shot: Image.Image, dpi: int = 0) -> Optional[tuple[int, int, int,
     return x + int(cols[0]), top, x + int(end), bottom
 
 
-def _text_tile(image: Image.Image, *, trim_sides=False) -> Optional[Image.Image]:
-    """Normalize dark and light rows to dark text on white, ~40 px per glyph."""
+def _text_glyphs(image: Image.Image, *, trim_sides=False, natural=False) -> Optional[Image.Image]:
+    """Normalize dark and light rows to dark text on white."""
     gray = np.asarray(image.convert("L"), dtype=np.float32)
     bg = np.median(gray)
     contrast = np.abs(gray - bg) * (255 / max(bg, 255 - bg))
     rows = np.flatnonzero((contrast > 50).any(axis=1))
     if len(rows) < 7:
         return None
+    if natural:
+        glyphs = image.crop((0, rows[0], image.width, rows[-1]+1)).convert("RGB")
+        return ImageOps.invert(glyphs) if bg < 128 else glyphs
     if trim_sides:
         cols = np.flatnonzero((contrast > 50).any(axis=0))
         contrast = contrast[:, cols[0]:cols[-1]+1]
-    tile = Image.fromarray(np.clip(255 - contrast[rows[0]:rows[-1]+1], 0, 255).astype(np.uint8))
-    scale = min(40 / tile.height, 2400 / tile.width)
+    return Image.fromarray(np.clip(255 - contrast[rows[0]:rows[-1]+1], 0, 255).astype(np.uint8))
+
+
+def _scale_glyphs(tile: Image.Image, height: int) -> Image.Image:
+    scale = min(height / tile.height, 2400 / tile.width)
     return tile.resize((max(1, round(tile.width * scale)), max(1, round(tile.height * scale))),
                        Image.Resampling.LANCZOS)
 
 
-def read_header(window_shot: Image.Image, box=None) -> str:
+def _resolve_header(readings, known_titles):
+    """Resolve without knowing which title the caller hopes to see."""
+    votes = Counter(title_key(s) for s in readings if title_key(s))
+    if not votes:
+        return ""
+    known = {title_key(s) for s in known_titles or ()}
+    exact = known.intersection(votes)
+    if len(exact) > 1:
+        return ""  # Two real conversations, never pick the more convenient one.
+    if exact:
+        key = exact.pop()
+        if len(votes) > 1 and votes[key] < 2:
+            return ""
+    else:
+        top = votes.most_common(2)
+        if len(top) > 1 and top[0][1] == top[1][1]:
+            return ""
+        key = top[0][0]
+    return next(s for s in readings if title_key(s) == key)
+
+
+def read_header(window_shot: Image.Image, box=None, *, known_titles=None, cache=None) -> str:
     box = box or header_box(window_shot)
     if not box:
         return ""
-    tile = _text_tile(window_shot.crop(box))
-    if tile is None:
-        return ""
-    canvas = Image.new("RGB", (tile.width + 80, tile.height + 80), "white")
-    canvas.paste(tile, (40, 40))
-    lines = sorted((ln for ln in run_windows_ocr(canvas) if ln.clean_text), key=lambda ln: ln.x1)
-    if (not lines or lines[0].x1 > 55 or lines[-1].x2 < tile.width + 25
-            or any(abs(ln.cy - lines[0].cy) > tile.height * 0.4 for ln in lines)):
-        return ""
-    return " ".join(ln.clean_text for ln in lines)
+    crop = window_shot.crop(box)
+    # Reuse readings, not authorization. Navigation, DB identity and fresh
+    # pixels must still be verified before paste and before submit.
+    key = (box, crop.mode, crop.tobytes())
+    if cache is not None and key in cache:
+        return _resolve_header(cache[key], known_titles)
+    # Large glyphs can merge Latin letters into a CJK glyph. Render each
+    # size from the original pixels and read the batch in one call.
+    tiles = {}
+    for natural, sizes in ((False, (40, 16, 18, 20, 22, 24, 26, 28, 32)), (True, (18, 22, 28, 36))):
+        glyphs = _text_glyphs(crop, natural=natural)
+        if glyphs is None:
+            continue
+        for height in sizes:
+            tile = _scale_glyphs(glyphs, height)
+            tiles[natural, tile.size] = tile
+    readings = _read_ocr_tiles([(0, tile) for tile in tiles.values()], single_line=True).get(0, [])
+    result = _resolve_header(readings, known_titles)
+    known = {title_key(t) for t in known_titles or ()}
+    # Only retry an unresolved row. A conflicting real title is a veto.
+    if known and title_key(result) not in known and len(known.intersection(map(title_key, readings))) < 2:
+        glyphs = _text_glyphs(crop)
+        if glyphs is not None:
+            # A separate batch changes character spacing without altering text.
+            alternatives = []
+            for height in (16, 18, 20, 22, 24, 26, 28, 32, 36, 40):
+                for ratio in (0.9, 1.1, 1.2):
+                    width = round(height * glyphs.width / glyphs.height * ratio)
+                    if 0 < width <= 2400:
+                        tile = glyphs.resize((width, height), Image.Resampling.BICUBIC)
+                        alternatives.append((0, tile))
+            readings.extend(_read_ocr_tiles(alternatives, single_line=True).get(0, []))
+            result = _resolve_header(readings, known_titles)
+    if cache is not None:
+        cache.clear()
+        if result and title_key(result) in known:
+            cache[key] = readings
+    return result
 
 
 def _sidebar_bands(shot, width, bar, start):
@@ -1548,7 +1604,7 @@ def _sidebar_bands(shot, width, bar, start):
         yield band, None
 
 
-def _read_sidebar_tiles(tiles):
+def _read_ocr_tiles(tiles, *, single_line=False):
     # Keep the source row index across scales and OCR omissions. A missing
     # recognition must never move the next title into a different project.
     results = {}
@@ -1568,8 +1624,12 @@ def _read_sidebar_tiles(tiles):
         for j, (idx, tile) in enumerate(batch):
             pieces = sorted(readings.get(j, []), key=lambda l: l.x1)
             tolerance = min(15, round(0.38 * tile.height))
+            if single_line and any(abs(l.cy - pieces[0].cy) > tile.height * 0.4 for l in pieces):
+                continue
             if pieces and pieces[0].x1 <= 40 + tolerance and pieces[-1].x2 >= tile.width + 40 - tolerance:
-                text = normalize_ocr_text(" ".join(l.clean_text for l in pieces))
+                text = " ".join(l.clean_text for l in pieces)
+                if not single_line:
+                    text = normalize_ocr_text(text)
                 results.setdefault(idx, []).append(text)
     return results
 
@@ -1578,6 +1638,8 @@ def _compact_sidebar_lines(shot, width, bar, names, titles, light=False):
     """Read the panel for structure and the text column for exact DB matches."""
     height = shot.height
     scale = min(3 if bar <= 34 else max(1, 78 / bar), 3600 / height)
+    if not light and bar <= 34:
+        scale = min(1.6, 3600 / height)
     panel = shot.crop((0, 0, width, height)).resize((round(width * scale), round(height * scale)),
                                                    Image.Resampling.LANCZOS)
     lines = [OcrLine(round(l.x1/scale), round(l.y1/scale), round(l.x2/scale), round(l.y2/scale),
@@ -1587,15 +1649,14 @@ def _compact_sidebar_lines(shot, width, bar, names, titles, light=False):
     end = _recent_boundary(shot, lines, width, bar) or height
     headings = []
     tiles, alternatives = [], []
-    if light:
-        for band, label in _sidebar_bands(shot, width, bar, start):
-            same = [ln for ln in lines if abs(ln.cy - band.cy) < 0.34 * bar and ln.x1 <= 1.9 * bar]
-            if label is not None and not any(ln.clean_text.casefold() in sections for ln in same):
-                headings.append(band)
-                alternatives.append((-len(headings), label))
-            elif not same and band.cy < end:
-                lines.append(band)
-        lines.sort(key=lambda ln: (ln.cy, ln.x1))
+    for band, label in _sidebar_bands(shot, width, bar, start):
+        same = [ln for ln in lines if abs(ln.cy - band.cy) < 0.34 * bar and ln.x1 <= 1.9 * bar]
+        if label is not None and not any(ln.clean_text.casefold() in sections for ln in same):
+            headings.append(band)
+            alternatives.append((-len(headings), label))
+        elif not same and band.cy < end:
+            lines.append(band)
+    lines.sort(key=lambda ln: (ln.cy, ln.x1))
 
     row_indices = []
     for idx, line in enumerate(lines):
@@ -1604,9 +1665,11 @@ def _compact_sidebar_lines(shot, width, bar, names, titles, light=False):
         row_indices.append(idx)
         radius = round(0.38 * bar)
         crop = shot.crop((bar, line.cy-radius, width-round(0.6*bar), line.cy+radius))
-        tile = _text_tile(crop, trim_sides=True)
-        if tile is not None:
-            tiles.append((idx, tile))
+        glyphs = _text_glyphs(crop, trim_sides=True)
+        if glyphs is not None:
+            tiles.append((idx, _scale_glyphs(glyphs, 40)))
+            if not light:
+                alternatives.append((idx, _scale_glyphs(glyphs, 20)))
         if light:
             # On white backgrounds enlarging antialiased strokes can merge
             # distinct glyphs. Also read the original colours at text sizes.
@@ -1630,7 +1693,7 @@ def _compact_sidebar_lines(shot, width, bar, names, titles, light=False):
     for name in names:
         known.setdefault("".join(project_key(name).split()), set()).add(name)
     title_keys = {project_key(t) for t in titles}
-    readings = _read_sidebar_tiles(tiles + alternatives)
+    readings = _read_ocr_tiles(tiles + alternatives)
     for idx in row_indices:
         variants = readings.get(idx, [])
         line = lines[idx]
@@ -1713,14 +1776,14 @@ def parse_codex_sidebar_and_header(
     w, h = window_shot.size
     divider = detect_sidebar_right_x(window_shot)
     sidebar_w = divider or int(w * 0.22)
-    header_title = "" if sidebar_only else read_header(window_shot)
+    header_title = "" if sidebar_only else read_header(window_shot, known_titles=known_thread_titles)
 
     # 2) 左侧边栏 OCR
     bar = _menu_height(window_shot, divider) if divider else 0
     light = bool(bar and np.median(np.asarray(window_shot.crop((0, 0, sidebar_w, h)).convert("L"))[::8, ::8]) > 180)
     if accessible_lines is not None:
         sb_lines = accessible_lines
-    elif sidebar_w > 3 * bar and 22 <= bar <= (90 if light else 34):
+    elif sidebar_w > 3 * bar and 22 <= bar <= 90:
         sb_lines = _compact_sidebar_lines(window_shot, sidebar_w, bar,
                                           known_project_names or [], known_thread_titles or [], light)
     else:
@@ -1791,7 +1854,7 @@ def parse_codex_sidebar_and_header(
         # 侧边栏已经向下滚动，「新聊天/置顶/项目」都已滚出视口 -> 从 Codex 顶栏下方开始全量扫描
         start_y = int(h * 0.105)
 
-    if light and not projects_header_y:
+    if bar and not projects_header_y:
         # The fixed Dot button may OCR as a folder icon plus a notification count.
         start_y = max(start_y, 4 * bar)
     raw_rows = [
