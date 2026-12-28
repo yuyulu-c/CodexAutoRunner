@@ -659,6 +659,17 @@ def _event_time(value: str) -> float:
         return 0.0
 
 
+def _matches_rollout_input(text: str, expected: str) -> bool:
+    """Compare the submitted text with its plain or Markdown hard-break form."""
+    actual = text.replace("\r\n", "\n").strip()
+    plain = expected.replace("\r\n", "\n").strip()
+    if actual == plain:
+        return True
+    # The desktop editor can serialize a pasted line break as backslash + LF.
+    # Encode the expected text; never remove literal backslashes from either side.
+    return "\n" in plain and actual == plain.replace("\n", "\\\n")
+
+
 def rollout_confirms_prompt(current: CodexWorkStatus, previous: CodexWorkStatus,
                             sent_at: float, expected: str) -> bool:
     """Require a new turn and its user input, not just a stop icon or task_started."""
@@ -667,6 +678,7 @@ def rollout_confirms_prompt(current: CodexWorkStatus, previous: CodexWorkStatus,
     same = current.thread_id == previous.thread_id
     offset = previous.file_size if same else 0
     started = matched = False
+    turn_id = None
     try:
         with Path(current.rollout_path).open("rb") as stream:
             # Bound reads even if a large pre-existing transcript was reindexed.
@@ -685,20 +697,43 @@ def rollout_confirms_prompt(current: CodexWorkStatus, previous: CodexWorkStatus,
                     continue
                 kind, typ = record.get("type"), payload.get("type")
                 if kind == "event_msg" and typ == "task_started":
+                    if payload.get("thread_id") and payload["thread_id"] != current.thread_id:
+                        return False
                     started, matched = True, False
+                    turn_id = payload.get("turn_id")
                     continue
                 if not started:
                     continue
+                if kind == "event_msg" and typ in ("task_complete", "turn_aborted", "turn_failed"):
+                    started = False
+                    continue
                 if kind == "event_msg" and typ == "user_message":
                     text = payload.get("message")
+                elif kind == "event_msg" and typ == "item_completed":
+                    item = payload.get("item")
+                    if not isinstance(item, dict) or item.get("type") != "UserMessage":
+                        continue
+                    # This representation is usable by itself only with both IDs.
+                    if not (turn_id and current.thread_id and payload.get("turn_id") and payload.get("thread_id")):
+                        continue
+                    parts = item.get("content")
+                    if not isinstance(parts, list) or not parts or not all(
+                            isinstance(part, dict) and part.get("type") == "text" for part in parts):
+                        continue
+                    text = "".join(part["text"] for part in parts)
                 elif kind == "response_item" and typ == "message" and payload.get("role") == "user":
                     text = "".join(part["text"] for part in payload.get("content", [])
                                    if isinstance(part, dict) and part.get("type") == "input_text")
-                    if text.startswith("<environment_context>") and text.rstrip().endswith("</environment_context>"):
-                        continue
                 else:
                     continue
-                if not isinstance(text, str) or text.strip().replace("\r\n", "\n") != expected.strip().replace("\r\n", "\n"):
+                if not isinstance(text, str):
+                    return False
+                if text.startswith("<environment_context>") and text.rstrip().endswith("</environment_context>"):
+                    continue
+                if (payload.get("thread_id") and payload["thread_id"] != current.thread_id
+                        or payload.get("turn_id") and payload["turn_id"] != turn_id):
+                    return False
+                if not _matches_rollout_input(text, expected):
                     return False
                 matched = True
     except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError):

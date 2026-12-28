@@ -7,9 +7,9 @@ Codex 智能切号与自动续跑核心引擎 (Windows)
    - 通过只读读取 Codex 本地 `state_*.sqlite` 与 `rollout-*.jsonl` 尾段（<1ms），精准判断 Codex 当前是否在工作中（`task_started` vs `task_complete`/`turn_aborted`）。
    - Codex 正在工作中时：仅按设定秒数（默认 45 秒）静默检查本地文件，不调 RelayShift、不截屏、不抢焦点。
    - 一旦检测到 Codex 空闲且有可用余额（`5h > 0%` 且 `Weekly > 0%`）：立刻唤起/切号并发送指令。
-2. 【两段话机制：第一段话只发一次，之后每次都只发第二段话】
-   - 首次发送使用「第一段话」（可选优先直接发送输入框已有文字，不覆盖），通过 rollout 出现新 `task_started`（或输入框清空）确认发送成功后，自动标记第一段话已完成。
-   - 此后每一次空闲续跑、切号或额度重置恢复，全部只发送「第二段话」。
+2. 【队列发送：单次提交，按目标会话回执扣次数】
+   - 仅在目标会话新回合中核实指令正文后确认发送，输入框清空或出现停止按钮不算回执。
+   - 未核实则暂停并保留队列，不自动补发。
 3. 【余额耗尽后大幅降频深度休眠 + 随时一键刷新】
    - 所有账号余额耗尽时，自动计算所有账号中最早的 `resetAt + 缓冲秒数`（无重置时间则按正常 5 小时窗口推算）。
    - 休眠期间大幅降低扫描频率（默认每隔 `2` 小时才轻扫一次 RelayShift，设 `0` 则直睡到 `resetAt` 中途不扫），全程阻塞休眠 ~0% CPU。
@@ -2928,7 +2928,7 @@ class CodexAutomationRunner:
           - auto / enter: 仅按 1 次 Enter
           - ctrl+enter: 仅按 1 次 Ctrl+Enter
           - click: 仅点击 1 次安全发送按钮
-        提交后耐心等待最多 12 秒检查本地 rollout 与输入框状态。
+        提交后最多等待 12 秒核对目标会话的新回合与消息正文。
         """
         if not self._verify_destination(win, cfg.target_project):
             return SendOutcome("target_mismatch", self._target_issue or "提交前会话未确认")
@@ -2973,7 +2973,7 @@ class CodexAutomationRunner:
         ):
             return SendOutcome("confirmed", "已在目标会话新回合中核实本次用户消息")
 
-        return SendOutcome("uncertain", "未确认目标会话收到本条指令，请人工核对，已暂停且保留队列")
+        return SendOutcome("uncertain", "已提交一次，但未核实目标会话回执。已暂停并保留队列，请先查看会话，避免重复发送")
 
     def _send_instruction_once(
         self,

@@ -1442,6 +1442,86 @@ class SchedulingTests(Sandbox):
                 self.runner._restore_project_navigation(Mock())
             ui.click.assert_called_once_with(60,75)
 
+    def _receipt_fixture(self):
+        path = self.root / "messages.jsonl"
+        sent = time.time()
+        def record(kind, **payload):
+            return json.dumps({"type":kind, "timestamp":bridge.datetime.fromtimestamp(sent).isoformat(),
+                               "payload":payload}) + "\n"
+        start = record("event_msg", type="task_started", turn_id="new")
+        path.write_bytes(start.encode())
+        before = bridge.CodexWorkStatus(False, "target", "A", rollout_path=str(path),
+                                       file_size=path.stat().st_size)
+        def append(body):
+            path.write_bytes((start + body).encode())
+            return core.replace(before, is_working=True, file_size=path.stat().st_size,
+                                file_mtime=sent, last_event="task_started")
+        return record, start, before, sent, append
+
+    def test_receipt_multiline_hard_breaks_preserve_literal_backslashes(self):
+        record, start, before, sent, append = self._receipt_fixture()
+        plain = "first\r\nC:\\work\\notes\r\nfinal"
+        for actual in ("first\nC:\\work\\notes\nfinal\n", "first\\\r\nC:\\work\\notes\\\r\nfinal\n"):
+            current = append(start + record("event_msg",type="user_message",message=actual))
+            self.assertTrue(bridge.rollout_confirms_prompt(current,before,sent,plain))
+            self.assertFalse(bridge.rollout_confirms_prompt(current,current,sent,plain))
+            self.assertFalse(bridge.rollout_confirms_prompt(current,before,sent+5,plain))
+            for other in ("first\nC:worknotes\nfinal", "first C:\\work\\notes final",
+                          "first\nC:\\work\\notes\nFINAL", "first\nC:\\work\\notes\n\nfinal",
+                          "first\nC:\\work\\notes\nfinal!", "first\nC:\\work\\notes\nfinal\\"):
+                self.assertFalse(bridge.rollout_confirms_prompt(current,before,sent,other))
+        self.assertFalse(bridge._matches_rollout_input("a\nb","a\\\nb"))
+        self.assertFalse(bridge._matches_rollout_input("a\\nb","a\nb"))
+        self.assertTrue(bridge._matches_rollout_input("a\\\nb","a\\\nb"))
+
+    def test_completed_user_message_requires_turn_and_thread(self):
+        record, start, before, sent, append = self._receipt_fixture()
+        def completed(thread="target",turn="new",kind="UserMessage",text="a\\\nb\n"):
+            return record("event_msg",type="item_completed",thread_id=thread,turn_id=turn,
+                          item={"type":kind,"content":[{"type":"text","text":text}]})
+        def matches(body):
+            return bridge.rollout_confirms_prompt(append(body),before,sent,"a\nb")
+        self.assertTrue(matches(start+completed()))
+        self.assertFalse(matches(completed()))
+        wrong_start = record("event_msg",type="task_started",thread_id="other",turn_id="new")
+        self.assertFalse(matches(wrong_start+completed()))
+        self.assertFalse(matches(start+completed(text="<environment_context>test</environment_context>")))
+        for bad in (completed(thread="other"),completed(turn="old"),completed(thread=""),
+                    completed(turn=""),completed(kind="AgentMessage"),completed(text="a\\\nX\n")):
+            self.assertFalse(matches(start+bad))
+        self.assertFalse(matches(start+record("event_msg",type="turn_aborted")+completed()))
+        self.assertFalse(matches(start+completed()+record("event_msg",type="user_message",message="other")))
+        self.assertFalse(matches(start+record("event_msg",type="user_message",message="a\nb",turn_id="old")))
+        self.assertTrue(matches(start+completed()+record("event_msg",type="task_complete")))
+
+    def test_submit_once_accepts_editor_serialization_and_consumes_one_repeat(self):
+        record, start, before, sent, append = self._receipt_fixture()
+        prompt = "甲"*78+"\n"+"乙"*24
+        stored = prompt.replace("\n","\\\n")+"\n"
+        self.assertEqual((len(prompt),len(stored)),(103,105))
+        response = record("response_item",type="message",role="user",
+                          content=[{"type":"input_text","text":stored}])
+        completed = record("event_msg",type="item_completed",thread_id="target",turn_id="new",
+                           item={"type":"UserMessage","content":[{"type":"text","text":stored}]})
+        cur = append(start+response+completed)
+        self.runner._thread_id = "target"
+        self.runner._dispatch_guard = lambda: True
+        self.runner.set_prompt_queue([dict(text=prompt,project="A",repeat_count=2)])
+        item = self.runner._snapshot_queue_items()[0]
+        with patch.object(self.runner,"_verify_destination",return_value=True),patch.object(core.time,"time",return_value=sent), \
+                patch.object(core,"get_codex_work_status",side_effect=[before,cur]) as work, \
+                patch.object(core,"pyautogui") as ui,patch.object(self.runner,"_sleep") as sleep:
+            result = self.runner._submit_once_and_confirm(Mock(),"enter","step",prompt,before,
+                                                           core.RunConfig(target_project="A"),self.home)
+            self.assertEqual(result.status,"confirmed")
+            self.assertEqual(work.call_args.kwargs["codex_dir"],self.home)
+            sleep.assert_not_called()
+            ui.press.assert_called_once_with("enter")
+            ui.click.assert_not_called()
+        _,remaining = self.runner._pop_item_matching(item)
+        self.assertEqual(remaining[0]["repeat_count"],1)
+        self.assertEqual(remaining[0]["text"],prompt)
+
     def test_wrong_rollout_and_unknown_state_are_not_receipts(self):
         self.runner._thread_id = "thread"
         pre = bridge.CodexWorkStatus(False)
