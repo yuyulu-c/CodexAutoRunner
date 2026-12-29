@@ -58,6 +58,7 @@ from relayshift_bridge import (
     CodexWorkStatus,
     LocalCodexProject,
     LocalCodexThread,
+    NETWORK_WARNINGS,
     OcrLine,
     RelayShiftClient,
     SidebarProject,
@@ -66,7 +67,6 @@ from relayshift_bridge import (
     detect_sidebar_right_x,
     find_bottom_toolbar_anchor_via_ocr,
     find_earliest_recovery,
-    find_new_chat_button_via_ocr,
     get_codex_work_status,
     header_box,
     load_codex_local_projects,
@@ -500,6 +500,8 @@ class CodexUIState:
     visual: Optional[VisualLocateResult] = None
     ocr_input_point: Optional[tuple[int, int]] = None
     conversation_locked: bool = False
+    network_warning: bool = False
+    multiple_editors: bool = False
 
 
 @dataclass
@@ -796,6 +798,30 @@ def _window_rect(win):
         except (AttributeError, OSError):
             pass
     return get_rect_tuple(win)
+
+
+def _region_controls(win, area):
+    """Walk the bound HWND, pruning offscreen lists and unrelated document branches."""
+    left, top, right, bottom = area
+    deadline = time.monotonic() + 2.5
+    stack = [(win, 0)]
+    for _ in range(3500):
+        if not stack or time.monotonic() >= deadline:
+            break
+        node, depth = stack.pop()
+        try:
+            if depth:
+                rect = get_rect_tuple(node)
+                l, t, r, b = rect
+                if l < r and t < b:
+                    if r <= left or l >= right or b <= top or t >= bottom or node.IsOffscreen:
+                        continue
+                    if left <= l and top <= t and r <= right and b <= bottom:
+                        yield node, rect
+            if depth < 48:
+                stack.extend((child, depth+1) for child in reversed(node.GetChildren()))
+        except Exception:
+            continue  # A recycled Electron row must not invalidate its siblings.
 
 
 def _centered_window(wr, wa, dpi=96):
@@ -1104,26 +1130,25 @@ def _scan_codex_ui_once(win: auto.Control) -> CodexUIState:
 
     quota_banner_text: Optional[str] = None
     edit_candidates: list[tuple[float, auto.Control, tuple[int, int, int, int]]] = []
+    editors = []
     named_send_candidates: list[tuple[int, auto.Control, str, bool, tuple[int, int, int, int]]] = []
     all_bottom_buttons: list[tuple[auto.Control, str, bool, tuple[int, int, int, int]]] = []
     toolbar_anchor_ys: list[int] = []
     stop_detected = False
     locked_elsewhere = False
+    network_warning = False
     stop_rect: Optional[tuple[int, int, int, int]] = None
 
     scanned = 0
     max_nodes = 2500
     deadline = time.monotonic() + 2.5
     stack: list[tuple[auto.Control, int]] = [(win, 0)]
-    max_depth = 20
+    max_depth = 48
 
     while stack and scanned < max_nodes and time.monotonic() < deadline:
         ctrl, depth = stack.pop()
         scanned += 1
 
-        ctype = ctrl.ControlTypeName
-        name = (ctrl.Name or "").strip()
-        name_l = name.lower()
         rect = get_rect_tuple(ctrl)
         l, t, r, b = rect
         w, h = r - l, b - t
@@ -1131,15 +1156,28 @@ def _scan_codex_ui_once(win: auto.Control) -> CodexUIState:
         cx = (l + r) / 2.0
         cy = (t + b) / 2.0
 
-        in_main_x = (not has_box) or (r > wl + ww * 0.20)
-        in_lower_half = (not has_box) or (b > wt + wh * 0.45)
-
-        if has_box and depth >= 3:
-            if r < wl + ww * 0.19 or b < wt + wh * 0.42:
+        if has_box and depth >= 3 and (r < wl + ww * 0.19 or b < wt + wh * 0.42 or l >= wr or t >= wb):
+            continue
+        # Electron exposes the scrolling transcript as a tall sibling of
+        # the fixed editor. Its text and action buttons are not UI warnings.
+        if depth >= 3 and has_box and l > wl + ww * 0.12 and h > wh * 1.1:
+            continue
+        try:
+            ctype = ctrl.ControlTypeName
+            if has_box and depth and ctrl.IsOffscreen:
                 continue
+            name = (ctrl.Name or "").strip() if ctype in (
+                "ButtonControl", "TextControl", "StatusBarControl", "AlertControl") else ""
+        except Exception:
+            continue  # Electron may replace a node while enumerating the frame.
+        name_l = name.casefold()
+        in_main_x = has_box and wl + ww * 0.20 < cx < wr and cy < wb
+        in_lower_half = cy > wt + wh * 0.55
 
-        if has_box and in_main_x and cy > wt + wh * 0.8 and conversation_locked(name):
+        if name and in_main_x and cy > wt + wh * 0.8 and conversation_locked(name):
             locked_elsewhere = True
+        if name and in_main_x and cy > wt + wh * 0.68 and name_l.startswith(NETWORK_WARNINGS):
+            network_warning = True
 
         if name and in_main_x and in_lower_half and quota_banner_text is None:
             for kw in QUOTA_BANNER_KEYWORDS:
@@ -1149,7 +1187,10 @@ def _scan_codex_ui_once(win: auto.Control) -> CodexUIState:
 
         if has_box and w >= 140 and h >= 16:
             if cx > wl + ww * 0.25 and cy > wt + wh * 0.55 and b <= wb + 10:
-                is_edit = ctype == "EditControl"
+                try:
+                    is_edit = ctype == "EditControl" and ctrl.IsEnabled and ctrl.IsKeyboardFocusable
+                except Exception:
+                    continue
                 is_editable_doc = False
                 if not is_edit and ctype in ("DocumentControl", "GroupControl", "PaneControl"):
                     if h < wh * 0.42 and getattr(ctrl, "IsKeyboardFocusable", False):
@@ -1160,7 +1201,7 @@ def _scan_codex_ui_once(win: auto.Control) -> CodexUIState:
                             pass
                 if is_edit or is_editable_doc:
                     score = (10000.0 if is_edit else 0.0) + b * 2.0 + w * 0.5
-                    edit_candidates.append((score, ctrl, rect))
+                    (editors if is_edit else edit_candidates).append((score, ctrl, rect))
 
         if ctype == "ButtonControl" and has_box and cx > wl + ww * 0.22 and cy > wt + wh * 0.72:
             is_enabled = bool(getattr(ctrl, "IsEnabled", True))
@@ -1188,9 +1229,15 @@ def _scan_codex_ui_once(win: auto.Control) -> CodexUIState:
 
     best_input = None
     best_input_rect = None
+    multiple_editors = False
+    edit_candidates = editors or edit_candidates
     if edit_candidates:
         edit_candidates.sort(key=lambda x: x[0], reverse=True)
         _, best_input, best_input_rect = edit_candidates[0]
+        # An inline question can have its own text box. Ignore only nested
+        # representations of the same field, never choose by vertical rank.
+        multiple_editors = any(not _point_hits_rect(((l+r)//2, (t+b)//2), best_input_rect, pad=0)
+                               for _, _, (l,t,r,b) in editors[1:])
 
     toolbar_anchor_y = int(np.median(toolbar_anchor_ys)) if toolbar_anchor_ys else None
 
@@ -1237,6 +1284,8 @@ def _scan_codex_ui_once(win: auto.Control) -> CodexUIState:
         stop_button_rect=stop_rect,
         stop_button_detected=stop_detected,
         conversation_locked=locked_elsewhere,
+        network_warning=network_warning,
+        multiple_editors=multiple_editors,
     )
 
 
@@ -1254,13 +1303,24 @@ def scan_codex_ui(
     if with_visual:
         visual, shot = locate_composer_visually(
             state.window_rect,
-            check_upper_card_ocr=check_quota_ocr,
-            check_network_ocr=check_network_ocr,
+            check_upper_card_ocr=check_quota_ocr and not state.quota_banner_text,
         )
         state.visual = visual
-        if check_network_ocr and shot is not None and not state.conversation_locked:
-            state.conversation_locked = conversation_locked_via_ocr(shot)
-        if visual is None and shot is not None:
+        if visual and state.input_rect:
+            l, t, r, b = state.input_rect
+            if not _point_hits_rect(((l+r)//2, (t+b)//2), visual.composer_rect, pad=0):
+                state.input_control = state.input_rect = None
+        if check_network_ocr and shot is not None and not state.conversation_locked and not state.network_warning:
+            # An exposed editor plus its toolbar is positive evidence of a usable
+            # composer. Still inspect a separate warning card or an incomplete UIA tree.
+            editor = state.input_control is not None and state.toolbar_anchor_y is not None
+            wl, wt, _, _ = state.window_rect
+            if visual and (visual.upper_card_rect or not editor):
+                visual.network_issue_ocr_text = ocr_check_card_for_network_issue(
+                    shot, visual.upper_card_rect, origin_x=wl, origin_y=wt)
+            if not editor or (visual and visual.upper_card_rect):
+                state.conversation_locked = conversation_locked_via_ocr(shot)
+        if visual is None and shot is not None and state.input_control is None and state.toolbar_anchor_y is None:
             wl, wt, _, _ = state.window_rect
             state.ocr_input_point = find_bottom_toolbar_anchor_via_ocr(shot, origin_x=wl, origin_y=wt)
     return state
@@ -1279,6 +1339,8 @@ def resolve_input_click_point(
     single_line_bias: bool = False,
     allow_fallback: bool = False,
 ) -> Optional[tuple[int, int, str]]:
+    if state.multiple_editors is True:
+        return None
     if state.input_rect:
         l, t, r, b = state.input_rect
         return int(l + (r - l) * 0.45), int(t + (b - t) * 0.55), "uia-edit"
@@ -2167,6 +2229,7 @@ class CodexAutomationRunner:
     @staticmethod
     def _nav_label(text):
         label = re.sub(r"\s+", "", text or "").casefold()
+        label = re.sub(r"^(?:切换模式[,，]当前模式[:：]|switchmode[,，]currentmode[:：])", "", label)
         label = re.sub(r"^(?:切换到|切换至|switchto|[○●◎✓])(?=codex$)", "", label)
         return re.sub(r"^(chatgpt|codex)[v∨⌄▾▼﹀]$", r"\1", label)
 
@@ -2179,7 +2242,7 @@ class CodexAutomationRunner:
         items = []
         deadline = time.monotonic() + 1.2
         try:
-            for idx, (ctrl, _) in enumerate(auto.WalkControl(win, maxDepth=18, includeTop=False)):
+            for idx, (ctrl, _) in enumerate(auto.WalkControl(win, maxDepth=40, includeTop=False)):
                 if idx >= 450 or time.monotonic() >= deadline or self._is_stopped():
                     break
                 kind = ctrl.ControlTypeName
@@ -2198,6 +2261,8 @@ class CodexAutomationRunner:
                 if (left <= x1 < x2 <= left+width and top <= y1 < y2 <= top+height
                         and 7 <= y2-y1 <= 90 and x1-left < 145):
                     items.append((label, kind, (x1+x2)//2, (y1+y2)//2))
+                    if not menu and kind == "ButtonControl" and label in ("codex", "chatgpt"):
+                        break
         except Exception:
             pass
         if (not menu and items) or (menu and any(i[0] == "codex" for i in items)):
@@ -2301,6 +2366,31 @@ class CodexAutomationRunner:
                 return True
         return False
 
+    def _sidebar_page(self, win, wr, shot, names, titles, *, project="", title="", pinned=False):
+        """Prefer the bound window's visible controls. OCR may fill missing rows only."""
+        width = detect_sidebar_right_x(shot) or int(shot.width * 0.22)
+        controls = self._sidebar_controls(win, wr, width, names, titles)
+        options = dict(known_project_names=names, known_thread_titles=titles,
+                       sidebar_only=True, pinned_only=pinned)
+        if controls:
+            info = {}
+            _, rows = parse_codex_sidebar_and_header(
+                shot, wr[0], wr[1], **options, accessible_lines=controls, diagnostics=info)
+            key = "__pinned__" if pinned else project_key(project)
+            exact = [p for p in rows if project_key(p.name) == key]
+            complete = any(not title or any(project_key(t.title) == project_key(title)
+                                             for t in p.threads) for p in exact)
+            if (info.get("chatgpt") or len(exact) > 1 or complete
+                    or (not project and (rows or info.get("recent_y")))
+                    or (info.get("recent_y") and not rows)):
+                info["source"] = "UIA"
+                return rows, info, controls
+        info = {}
+        _, rows = parse_codex_sidebar_and_header(
+            shot, wr[0], wr[1], **options, control_hints=controls, diagnostics=info)
+        info["source"] = "UIA + OCR" if controls else "OCR"
+        return rows, info, controls
+
     def _sidebar_ready(self, win, home) -> bool:
         wr = _window_rect(win)
         _, shot = locate_composer_visually(wr)
@@ -2310,20 +2400,13 @@ class CodexAutomationRunner:
         names = [p.name for p in local]
         if not names:
             return False
-        info = {}
-        _, projects = parse_codex_sidebar_and_header(
-            shot, wr[0], wr[1], names, sidebar_only=True, diagnostics=info,
-            known_thread_titles=[t.title for p in local for t in p.threads])
+        projects, info, _ = self._sidebar_page(
+            win, wr, shot, names, [t.title for p in local for t in p.threads])
         if info.get("chatgpt"):
             return False
         keys = {project_key(name) for name in names}
         ready = any(project_key(p.name) in keys for p in projects)
-        if not ready:
-            rows = self._sidebar_controls(win, wr, info["width"], names, [])
-            ready = any(project_key(row.clean_text) in keys and row.cy < (info.get("recent_y") or shot.height)
-                        for row in rows)
-        # A readable Codex frame is ready for navigation, not for sending.
-        # Do not require the same project OCR to succeed twice to reach UIA.
+        # A readable Codex frame authorizes navigation, never sending.
         ready = ready or bool(info.get("divider") and (info.get("recent_y") or header_box(shot)))
         return ready and self._foreground(win) and _window_rect(win) == wr
 
@@ -2416,28 +2499,42 @@ class CodexAutomationRunner:
         raise InstanceWindowError(f"指定 Codex 窗口未就绪：{reason}。未强制关闭或重复启动")
 
     def _sidebar_controls(self, win, wr, width, names, titles):
-        """Fallback for OCR misses. Use only visible named controls inside this window's sidebar."""
-        valid = {project_key(n) for n in [*names, *titles, "置顶", "项目", "最近", "Pinned", "Projects", "Recent", "Recents"]}
+        """Collect visible folder and thread buttons, including nested Electron lists."""
+        sections = {"置顶", "项目", "最近", "pinned", "project", "projects", "recent", "recents"}
+        known = {project_key(n) for n in [*names, *titles]}
+        valid = known | sections
         left, top, _, bottom = wr
         rows = {}
-        deadline = time.monotonic() + 1.5
-        try:
-            for idx, (ctrl, _) in enumerate(auto.WalkControl(win, maxDepth=16, includeTop=False)):
-                if idx >= 550 or time.monotonic() >= deadline or self._is_stopped():
-                    break
-                if ctrl.ControlTypeName not in ("ButtonControl", "TextControl", "ListItemControl",
-                                                "TreeItemControl", "HyperlinkControl") or ctrl.IsOffscreen:
+        # Real desktop builds place folders at depth 27 and titles at 32.
+        for ctrl, (x1, y1, x2, y2) in _region_controls(win, (left, top, left+width, bottom)):
+            if self._is_stopped():
+                break
+            try:
+                kind = ctrl.ControlTypeName
+                if kind not in ("ButtonControl", "TextControl", "ListItemControl",
+                                "TreeItemControl", "HyperlinkControl") or not 8 <= y2-y1 <= 100:
                     continue
                 raw = (ctrl.Name or "").strip()
                 key = project_key(raw)
-                if not key or key not in valid:
+                if self._nav_label(raw) == "chatgpt" and y2-top <= 156 and x1-left < 125:
+                    raw, key = "ChatGPT", "chatgpt"
+                elif not key or key not in valid:
                     continue
-                x1, y1, x2, y2 = get_rect_tuple(ctrl)
-                if (left <= x1 < x2 <= left + width and top < y1 < y2 < bottom and 8 <= y2-y1 <= 80
-                        and not any(k == key and abs(cy-(y1+y2)//2) <= 10 for k, cy in rows)):
-                    rows[key, (y1+y2)//2] = OcrLine(x1-left, y1-top, x2-left, y2-top, raw, normalize_ocr_text(raw))
-        except Exception:
-            return []
+                if not any(k == key and abs(cy-(y1+y2)//2) <= 10 for k, cy in rows):
+                    item = False
+                    if key in sections and key in known:
+                        parent = ctrl
+                        for _ in range(7):
+                            if not parent or parent == win:
+                                break
+                            if parent.ControlTypeName in ("ListItemControl", "TreeItemControl"):
+                                item = True
+                                break
+                            parent = parent.GetParentControl()
+                    rows[key, (y1+y2)//2] = OcrLine(x1-left, y1-top, x2-left, y2-top, raw, raw,
+                                                    from_control=True, list_item=item)
+            except Exception:
+                continue
         return sorted(rows.values(), key=lambda ln: ln.cy)
 
     def _locate_project_in_sidebar(
@@ -2448,7 +2545,6 @@ class CodexAutomationRunner:
         codex_home: Optional[Path] = None,
         pinned_title: str = "",
         wanted_title: str = "",
-        prefer_controls: bool = False,
         continuation_title: str = "",
     ) -> tuple[Optional[SidebarProject], Optional[LocalCodexProject], str, list[SidebarProject]]:
         """
@@ -2497,12 +2593,10 @@ class CodexAutomationRunner:
                 _, shot = locate_composer_visually(wr)
                 if shot is None:
                     return None, target_local, "", []
-                info = {}
                 scans += 1
-                _, projects = parse_codex_sidebar_and_header(
-                    shot, wr[0], wr[1], known_project_names=known_names,
-                    sidebar_only=True, pinned_only=bool(pinned_title), diagnostics=info,
-                    known_thread_titles=titles)
+                projects, info, controls = self._sidebar_page(
+                    win, wr, shot, known_names, titles, project=proj_kw,
+                    title=desired or continuation_title, pinned=bool(pinned_title))
                 if info.get("chatgpt"):
                     if not restored and self._restore_project_navigation(win):
                         restored = True
@@ -2510,38 +2604,9 @@ class CodexAutomationRunner:
                         continue
                     raise InstanceWindowError("左上角仍为 ChatGPT，尚未进入 Codex 项目侧栏")
                 has_known = info.get("known") or any(project_key(p.name) in known_keys for p in projects)
-                # Seeing *another* known folder says nothing about the target.
-                # Resolve the current screen through UIA before moving the wheel.
-                detected = target_rows(projects, desired)
-                controls = []
+                control_frames += int(bool(controls))
                 recent_frames += int(bool(info.get("recent_y")))
-                ambiguous_frames += int(len(detected) > 1)
-                if prefer_controls or len(detected) != 1 or not detected[0].threads:
-                    controls = self._sidebar_controls(win, wr, info.get("width", int(shot.width*0.22)), known_names, titles)
-                    if info.get("recent_y"):
-                        controls = [ln for ln in controls if ln.cy < info["recent_y"]]
-                    if controls:
-                        control_frames += 1
-                        accessible_info = {}
-                        _, accessible = parse_codex_sidebar_and_header(
-                            shot, wr[0], wr[1], known_project_names=known_names, sidebar_only=True,
-                            pinned_only=bool(pinned_title), accessible_lines=controls, diagnostics=accessible_info)
-                        if accessible_info.get("recent_y") and not info.get("recent_y"):
-                            info["recent_y"] = accessible_info["recent_y"]
-                            recent_frames += 1
-                            cutoff = wr[1] + info["recent_y"]
-                            projects = [p for p in projects if p.center[1] < cutoff]
-                            for row in projects:
-                                row.threads = [t for t in row.threads if t.center[1] < cutoff]
-                            detected = target_rows(projects, desired)
-                        candidates = target_rows(accessible, desired)
-                        if len(candidates) == 1 and (not detected or candidates[0].threads):
-                            projects = accessible
-                            self.log("侧栏 OCR 未命中，改用窗口内可见的辅助功能控件。", "INFO")
-                        for key in ("pinned_visible", "full_pinned"):
-                            if accessible_info.get(key):
-                                info[key] = True
-                        has_known = has_known or accessible_info["known"] or accessible_info["section"]
+                ambiguous_frames += int(len(target_rows(projects, desired)) > 1)
                 if not self._foreground(win) or _window_rect(win) != wr or self._is_stopped():
                     return None, target_local, "", []
                 if continuation_title and not pinned_title and info.get("divider"):
@@ -2617,6 +2682,56 @@ class CodexAutomationRunner:
                      "请检查折叠、置顶或会话是否仍存在。", "WARN")
         return None, target_local, "", projects
 
+    @staticmethod
+    def _new_chat_bound(win, wr, shot, project):
+        left, top, right, bottom = wr
+        width, height = right-left, bottom-top
+        region = (left + int(width*.24), top + int(height*.34),
+                  left + int(width*.94), top + int(height*.88))
+        headings = set()
+        for ctrl, _ in _region_controls(win, region):
+            try:
+                if ctrl.ControlTypeName not in ("TextControl", "GroupControl"):
+                    continue
+                label = (ctrl.Name or "").strip()
+                hit = re.fullmatch(r"(?:我们应该在\s*(.+?)\s*中做些什么|what should we (?:do|work on) in (.+?))[?？]?",
+                                   label, re.I)
+                # A sentence in the chat transcript is not a page heading.
+                if hit and ctrl.GetPropertyValue(auto.PropertyId.AriaRoleProperty) == "heading":
+                    headings.add(project_key(hit[1] or hit[2]))
+            except Exception:
+                continue
+        if headings:
+            return headings == {project_key(project)}
+        return verify_new_chat_project_via_ocr(shot, project)[0]
+
+    @staticmethod
+    def _project_compose_control(win, wr, project, width):
+        left, top, _, bottom = wr
+        y = project.center[1]
+        radius = max(40, project.rect[3] - project.rect[1])
+        region = (left, max(top, y-radius), left+width, min(bottom, y+radius))
+        hits = []
+        for ctrl, (l, t, r, b) in _region_controls(win, region):
+            if not t <= y < b or l < left + width*.5:
+                continue
+            try:
+                if ctrl.ControlTypeName != "ButtonControl":
+                    continue
+                label = (ctrl.Name or "").strip()
+                match = re.fullmatch(r"(?:在\s*(.+?)\s*中(?:开始新聊天|新建聊天)|(?:start )?new chat in (.+))",
+                                     label, re.I)
+                if not match:
+                    continue
+                name = match[1] or match[2]
+                enabled = ctrl.IsEnabled
+            except Exception:
+                continue
+            if not enabled or project_key(name) != project_key(project.name) or hits:
+                raise InstanceWindowError("项目行的新聊天控件不可用或归属不唯一")
+            hits.append(((l+r)//2, (t+b)//2))
+        return hits[0] if hits else None
+
     def _create_new_chat_in_project(
         self,
         win: auto.Control,
@@ -2627,7 +2742,7 @@ class CodexAutomationRunner:
         """
         在指定项目中创建完全新的空白对话：
         1. 若当前已经处于目标项目的全新空白对话页（「我们应该在 <项目名> 中做些什么」），直接复用。
-        2. 否则定位目标项目行（支持翻页），通过悬停前后像素差分精准锁定该行最右侧的「新建聊天」图标并点击。
+        2. 优先使用项目行中带项目名的按钮，无控件时才通过悬停差分定位。
         3. 不允许回退到未绑定项目的通用新聊天按钮。
         """
         proj_kw = target_project.strip()
@@ -2640,11 +2755,9 @@ class CodexAutomationRunner:
         w, h = wr[2] - wr[0], wr[3] - wr[1]
 
         _, shot0 = locate_composer_visually(wr)
-        if shot0 is not None:
-            already_ok, preview = verify_new_chat_project_via_ocr(shot0, proj_kw)
-            if already_ok:
-                self.log(f"当前已处于目标项目 {proj_kw or '默认'!r} 的全新空白对话界面，直接准备输入。", "SUCCESS")
-                return True
+        if shot0 is not None and self._new_chat_bound(win, wr, shot0, proj_kw):
+            self.log(f"当前已处于目标项目 {proj_kw!r} 的全新空白对话界面，直接准备输入。", "SUCCESS")
+            return True
 
         # 指定了目标项目 -> 定位项目行，悬停并用前后像素差分精确定位该行右侧的「📝 新建项目聊天」按钮！
         matched_proj, _, _, visible_projs = self._locate_project_in_sidebar(
@@ -2668,6 +2781,13 @@ class CodexAutomationRunner:
             self._sleep(0.45)
             after_shot = ImageGrab.grab(bbox=wr, all_screens=True)
             after_arr = np.array(after_shot.convert("RGB"))
+            button = self._project_compose_control(win, wr, proj, sidebar_right_x or int(w*.178))
+            if button:
+                if not self._dispatch_guard() or _window_rect(win) != wr:
+                    raise InstanceWindowError("新建对话前窗口已变化")
+                pyautogui.click(*button)
+                self._sleep(1.0)
+                return button
 
             rel_y = proj.center[1] - wr[1]
             y1 = max(0, rel_y - 16)
@@ -2724,7 +2844,7 @@ class CodexAutomationRunner:
                         icon_rel_x = x_start + int(round((last_seg[0] + last_seg[-1]) / 2.0))
 
             if icon_rel_x is None:
-                icon_rel_x = (sidebar_right_x - 54) if sidebar_right_x is not None else int(w * 0.167)
+                raise InstanceWindowError("未找到项目的新聊天控件或可核实的悬停图标")
 
             click_x = wr[0] + icon_rel_x
             click_y = proj.center[1]
@@ -2741,11 +2861,9 @@ class CodexAutomationRunner:
                 if not self._dispatch_guard():
                     return False
                 _, verify_shot = locate_composer_visually(wr)
-                if verify_shot is not None:
-                    ok_new, _ = verify_new_chat_project_via_ocr(verify_shot, proj_kw)
-                    if ok_new:
-                        self.log(f"已确认在项目 {matched_proj.name!r} 中创建全新空白对话！", "SUCCESS")
-                        return True
+                if verify_shot is not None and self._new_chat_bound(win, wr, verify_shot, proj_kw):
+                    self.log(f"已确认在项目 {matched_proj.name!r} 中创建全新空白对话！", "SUCCESS")
+                    return True
                 if attempt == 0:
                     self.log("新对话页未就绪，重新读取项目标题，不重复新建。", "INFO")
                     self._sleep(0.6)
@@ -2765,7 +2883,6 @@ class CodexAutomationRunner:
         max_scroll_pages: int = 72,
         codex_home: Optional[Path] = None,
         expected_id: str = "",
-        prefer_controls: bool = False,
     ) -> bool:
         self._selected_title = self._thread_id = ""
         all_projects = load_codex_local_projects(codex_home)
@@ -2780,11 +2897,11 @@ class CodexAutomationRunner:
             return self._target_failed("会话标题不唯一，无法核实项目归属")
         pinned = title if thread.is_pinned else ""
         proj, local, _, _ = self._locate_project_in_sidebar(
-            win, target_project, max_scroll_pages, codex_home, pinned_title=pinned, prefer_controls=prefer_controls,
+            win, target_project, max_scroll_pages, codex_home, pinned_title=pinned,
             continuation_title=title)
         if not proj and pinned:
             proj, local, _, _ = self._locate_project_in_sidebar(
-                win, target_project, max_scroll_pages, codex_home, prefer_controls=prefer_controls, continuation_title=title)
+                win, target_project, max_scroll_pages, codex_home, continuation_title=title)
         if proj is None or local is None:
             return self._target_failed("侧栏未定位到目标项目或置顶会话")
         if not proj.threads:
@@ -2793,7 +2910,7 @@ class CodexAutomationRunner:
             pyautogui.click(*proj.center)
             self._sleep(1.0)
             proj, _, _, _ = self._locate_project_in_sidebar(
-                win, target_project, max_scroll_pages, codex_home, prefer_controls=True, continuation_title=title)
+                win, target_project, max_scroll_pages, codex_home, continuation_title=title)
             if not proj:
                 return self._target_failed("展开项目后未找到项目行")
         hits = [t for t in proj.threads if matches_unique_title(t.title, title, titles)]
@@ -2929,8 +3046,7 @@ class CodexAutomationRunner:
             projects = load_codex_local_projects(self._selected_home)
             if sum(project_key(p.name) == project_key(project) for p in projects) != 1:
                 return self._target_failed("新对话项目不存在或不唯一")
-            valid, _ = verify_new_chat_project_via_ocr(shot, project)
-            if not valid:
+            if not self._new_chat_bound(win, wr, shot, project):
                 return self._target_failed("新对话页未显示正确的项目名")
         if not self._foreground(win) or _window_rect(win) != wr:
             return self._target_failed("确认标题时窗口焦点或位置发生变化")
@@ -2970,7 +3086,7 @@ class CodexAutomationRunner:
                 if not ready and self._dispatch_guard():
                     ready = self._select_project_in_codex(
                         win, project, keyword, codex_home=home, expected_id=expected_id,
-                        max_scroll_pages=4 if attempt else 72, prefer_controls=bool(attempt))
+                        max_scroll_pages=4 if attempt else 72)
             issue = binding_issue()
             if issue:
                 return issue
@@ -2980,7 +3096,7 @@ class CodexAutomationRunner:
                 return ""
             reason = self._target_issue or ("新对话项目未确认" if new_chat else "目标会话未确认")
             if not attempt:
-                action = "复核新对话项目" if new_chat else "复核标题，必要时用侧栏控件重新定位"
+                action = "复核新对话项目" if new_chat else "复核标题，必要时重新读取侧栏"
                 self.log(f"{reason}，立即恢复焦点并{action}。", "INFO")
         return reason
 
@@ -3152,7 +3268,7 @@ class CodexAutomationRunner:
                     self.log(f"[{step_label}] 检测到「额度已用完」横幅 ({ocr_note})，中止发送并转回账号检测。", "WARN")
                     return SendOutcome("quota_blocked", str(ocr_note))
 
-            if state.visual and state.visual.network_issue_ocr_text:
+            if state.network_warning is True or (state.visual and state.visual.network_issue_ocr_text):
                 net_note = state.visual.network_issue_ocr_text
                 self.log(f"[{step_label}] 检测到 Codex 网络断连/重连提示 ({net_note})，禁止强发，进入防卡死退避！", "WARN")
                 return SendOutcome("network_stalled", net_note)
@@ -3160,6 +3276,8 @@ class CodexAutomationRunner:
             if state.stop_button_detected or (state.visual and state.visual.stop_button_visual):
                 self.log(f"[{step_label}] 界面检测到白色停止按钮 ■（Codex 正在输出/工作中），取消本次发送。", "INFO")
                 return SendOutcome("already_working", "视觉检测到停止按钮")
+            if state.multiple_editors is True:
+                return SendOutcome("target_mismatch", "窗口内有多个独立输入框，请先处理其他编辑区或待答问题")
 
             # 3) 精准定位输入框（严禁盲点 window-edge-fallback！）
             if not self._dispatch_guard():
@@ -3344,7 +3462,7 @@ class CodexAutomationRunner:
             state = scan_codex_ui(win, retry_for_electron=False, with_visual=False)
             visual, shot = locate_composer_visually(state.window_rect, check_upper_card_ocr=True)
             state.visual = visual
-            if visual is None and shot is not None:
+            if visual is None and shot is not None and state.input_control is None and state.toolbar_anchor_y is None:
                 state.ocr_input_point = find_bottom_toolbar_anchor_via_ocr(shot, origin_x=wr[0], origin_y=wr[1])
 
             if visual and visual.quota_banner_visual:
@@ -3368,16 +3486,16 @@ class CodexAutomationRunner:
                 self.log(f"已从 Codex 本地数据库读取全部 {len(local_projects)} 个项目。", "SUCCESS")
             if shot is not None:
                 try:
-                    header_title, projects = parse_codex_sidebar_and_header(
-                        shot,
-                        origin_x=wr[0],
-                        origin_y=wr[1],
-                        known_project_names=known_names or None,
-                        known_thread_titles=[t.title for p in local_projects for t in p.threads],
-                    )
-                    self.log("已检查当前会话标题 (OCR)。", "INFO")
+                    titles = [t.title for p in local_projects for t in p.threads]
+                    projects, info, _ = self._sidebar_page(win, wr, shot, known_names, titles,
+                                                           project=highlight_project)
+                    box = header_box(shot)
+                    control = self._header_control(win, wr, box) if box else ""
+                    header_title = control or read_header(shot, box, known_titles=titles)
+                    source = "UIA" if control else "OCR"
+                    self.log(f"侧栏读取：{info['source']}，标题读取：{source}。", "INFO")
                 except Exception as exc:
-                    self.log(f"侧边栏 OCR 识别失败: {exc}", "WARN")
+                    self.log(f"侧边栏或标题读取失败：{type(exc).__name__}", "WARN")
 
             pt_in = resolve_input_click_point(state, single_line_bias=False, allow_fallback=True)
             ix, iy, isrc = pt_in if pt_in is not None else (0, 0, "none")

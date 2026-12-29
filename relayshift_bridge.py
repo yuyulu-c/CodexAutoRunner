@@ -456,6 +456,8 @@ class OcrLine:
     y2: int
     raw_text: str
     clean_text: str
+    from_control: bool = False
+    list_item: bool = False
 
     @property
     def cx(self) -> int:
@@ -1233,6 +1235,12 @@ def ocr_check_card_for_quota_banner(
     return None
 
 
+NETWORK_WARNINGS = (
+    "正在重新连接", "reconnecting", "连接已断开", "connection lost",
+    "network error", "请检查网络", "无法连接", "stream disconnected",
+)
+
+
 def ocr_check_card_for_network_issue(
     window_shot: Image.Image,
     card_rect_abs: Optional[tuple[int, int, int, int]],
@@ -1256,16 +1264,7 @@ def ocr_check_card_for_network_issue(
         return None
     joined = " ".join(ln.clean_text for ln in lines if ln.clean_text)
     low = joined.lower()
-    for kw in (
-        "正在重新连接",
-        "reconnecting",
-        "连接已断开",
-        "connection lost",
-        "network error",
-        "请检查网络",
-        "无法连接",
-        "stream disconnected",
-    ):
+    for kw in NETWORK_WARNINGS:
         if kw in low:
             return joined[:80]
     return None
@@ -1782,7 +1781,7 @@ def _compact_sidebar_lines(shot, width, bar, names, titles, light=False):
 
 
 def _recent_boundary(shot, lines, width, bar):
-    labels = [ln.y1 for ln in lines if ln.clean_text.casefold() in ("最近", "recent", "recents")
+    labels = [ln.y1 for ln in lines if not ln.list_item and ln.clean_text.casefold() in ("最近", "recent", "recents")
               and (not bar or ln.x1 < 0.8 * bar)]
     if labels:
         return min(labels)
@@ -1823,6 +1822,7 @@ def parse_codex_sidebar_and_header(
     diagnostics: Optional[dict] = None,
     accessible_lines: Optional[list[OcrLine]] = None,
     known_thread_titles: Optional[list[str]] = None,
+    control_hints: Optional[list[OcrLine]] = None,
 ) -> tuple[str, list[SidebarProject]]:
     """
     对 Codex 窗口截图裁剪左侧边栏 + 顶部标题栏执行一次 OCR，返回：
@@ -1847,6 +1847,13 @@ def parse_codex_sidebar_and_header(
         # Leave OCR a small right margin, but never consume text from the chat pane.
         sidebar_crop = window_shot.crop((0, 0, sidebar_w + (20 if divider else 0), h))
         sb_lines = [ln for ln in run_windows_ocr(sidebar_crop) if ln.x2 <= sidebar_w]
+    if control_hints:
+        # Only fill gaps. Never let OCR overwrite a named control on this row.
+        tolerance = max(6, round(bar * 0.34)) if bar else 10
+        sb_lines = [ln for ln in sb_lines if not any(
+            abs(ln.cy - ctrl.cy) <= tolerance for ctrl in control_hints)]
+        sb_lines.extend(control_hints)
+        sb_lines.sort(key=lambda ln: (ln.cy, ln.x1))
     # 找到 "项目" / "Projects" 分区标题的 Y 坐标，以及底部账号区的 Y 上界
     projects_header_y: Optional[int] = None
     top_nav_max_y: Optional[int] = None
@@ -1857,6 +1864,8 @@ def parse_codex_sidebar_and_header(
         sb_lines = [ln for ln in sb_lines if ln.cy < recent_y]
 
     for ln in sb_lines:
+        if ln.list_item:
+            continue  # A project or chat can itself be named Project, Recent or Pinned.
         txt_l = ln.clean_text.lower()
         if txt_l in ("项目", "projects", "project"):
             projects_header_y = ln.y2
@@ -1884,7 +1893,7 @@ def parse_codex_sidebar_and_header(
         for ln in sb_lines:
             if not (pinned_y < ln.cy < (projects_header_y or bottom_limit_y)) or not ln.clean_text:
                 continue
-            if ln.clean_text.casefold() in ("项目", "projects", "project"):
+            if not ln.list_item and ln.clean_text.casefold() in ("项目", "projects", "project"):
                 break
             if project_key(ln.clean_text) in known_keys:
                 continue  # A pinned folder is not a conversation.
@@ -1897,7 +1906,7 @@ def parse_codex_sidebar_and_header(
     pinned_projects = []
     if full_pinned and known_keys:
         pinned_rows = [l for l in sb_lines if pinned_y < l.cy < projects_header_y and
-                       l.clean_text.casefold() not in ("项目", "projects", "project")]
+                       (l.list_item or l.clean_text.casefold() not in ("项目", "projects", "project"))]
         pinned_projects = _group_sidebar_rows(pinned_rows, known_project_names, sidebar_w, h,
                                               origin_x, origin_y, accessible_lines is not None, True, bar)
         pinned_projects = [p for p in pinned_projects if project_key(p.name) in known_keys]
@@ -1980,7 +1989,7 @@ def _group_sidebar_rows(raw_rows, known_project_names, sidebar_w, h, origin_x, o
         matches_known_db = _is_known_project(row.raw_text)
 
         # 若侧边栏已向下滚动，第一条可见行可能是上一个项目的子会话而非项目名；有本地项目库时优先以项目库和缩进判断
-        if accessible and known_keys:
+        if (accessible or row.from_control) and known_keys:
             # UIA rows were filtered to exact project and conversation names.
             # Button bounds often have identical indentation for both.
             is_project = project_key(row.clean_text) in known_keys

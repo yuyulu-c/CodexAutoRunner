@@ -1491,7 +1491,7 @@ class SchedulingTests(Sandbox):
         _, pins = bridge.parse_codex_sidebar_and_header(shot,0,0,names,True,True,accessible_lines=lines)
         self.assertEqual([t.title for t in pins[0].threads],["Pinned title","Thread A"])
 
-    def test_visible_other_folder_does_not_skip_target_control_before_scroll(self):
+    def test_visible_folder_controls_do_not_require_ocr_or_scroll(self):
         shot = Image.new("RGB",(1280,764))
         projects = [bridge.LocalCodexProject(str(idx),name,idx) for idx,name in enumerate(["test","test1"])]
         lines = [bridge.OcrLine(12,y,58,y+12,n,n) for y,n in [(382,"项目"),(408,"3 testl"),(460,"test")]]
@@ -1499,13 +1499,124 @@ class SchedulingTests(Sandbox):
         with patch.object(self.runner,"_foreground",return_value=True),patch.object(self.runner,"_sleep"), \
                 patch.object(core,"get_rect_tuple",return_value=(0,0,*shot.size)),patch.object(core,"focus_window",return_value=True), \
                 patch.object(core,"pyautogui") as ui,patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
-                patch.object(bridge,"run_windows_ocr",return_value=lines), \
+                patch.object(bridge,"run_windows_ocr",return_value=lines) as ocr, \
                 patch.object(self.runner,"_sidebar_controls",return_value=controls) as fallback, \
                 patch.object(core,"load_codex_local_projects",return_value=projects):
             hit = self.runner._locate_project_in_sidebar(Mock(),"test1")[0]
             self.assertEqual((hit.name,hit.center[1]),("test1",414))
             fallback.assert_called_once()
+            ocr.assert_not_called()
             self.assertFalse(ui.mock_calls)
+
+    @staticmethod
+    def _tree_node(kind, name, rect, *children):
+        node = Mock(ControlTypeName=kind,Name=name,IsOffscreen=False,IsEnabled=True,IsKeyboardFocusable=True)
+        node.BoundingRectangle = Mock(left=rect[0],top=rect[1],right=rect[2],bottom=rect[3])
+        node.GetChildren.return_value = list(children)
+        return node
+
+    def test_deep_electron_rows_and_editor_work_without_ocr(self):
+        node = self._tree_node
+        frame = Image.new("RGB",(1369,931),(24,)*3)
+        frame.paste((31,)*3,(0,0,260,931))
+        frame.paste((45,)*3,(0,35,1369,36))
+        wr = (-1469,60,-100,991)
+        folder = node("ButtonControl","Project",(-1461,385,-1227,415))
+        folder.GetParentControl.return_value = Mock(ControlTypeName="ListItemControl")
+        title = node("ButtonControl","My title",(-1461,416,-1227,446),
+                     node("TextControl","My title",(-1429,421,-1298,440)))
+        edit = node("EditControl","",(-1010,891,-298,931))
+        toolbar = node("ButtonControl","GPT",(-510,939,-366,967))
+        stop = node("ButtonControl","停止",(-322,939,-294,967))
+        body = node("GroupControl","",(-1208,-2400,-100,1050),
+                    node("TextControl","额度已用完",(-1100,760,-450,780)))
+        win = node("GroupControl","",wr,folder,title,body,edit,toolbar,stop)
+        for _ in range(31):
+            win = node("GroupControl","",wr,win)
+        with patch.object(core,"_window_rect",return_value=wr), \
+                patch.object(self.runner,"_foreground",return_value=True), \
+                patch.object(core,"locate_composer_visually",return_value=(None,frame)), \
+                patch.object(bridge,"run_windows_ocr",side_effect=AssertionError("unexpected OCR")) as ocr:
+            rows,info,controls = self.runner._sidebar_page(win,wr,frame,["Project"],["My title"],
+                                                         project="Project",title="My title")
+            self.assertEqual(info["source"],"UIA")
+            self.assertEqual(len(controls),2)
+            self.assertEqual(rows[0].threads[0].center,(-1344,431))
+            state = core.scan_codex_ui(win,check_network_ocr=True,check_quota_ocr=True)
+            self.assertIs(state.input_control,edit)
+            self.assertTrue(state.stop_button_detected)
+            self.assertIsNone(state.quota_banner_text)
+            self.assertEqual(core.resolve_input_click_point(state)[-1],"uia-edit")
+            ocr.assert_not_called()
+
+    def test_partial_controls_override_wrong_ocr_on_same_row(self):
+        shot = Image.new("RGB",(1280,764))
+        ui = [bridge.OcrLine(8,401,160,423,"Other","Other",True)]
+        lines = [bridge.OcrLine(14,405,99,419,"Project","Project"),
+                 bridge.OcrLine(40,436,130,450,"Wanted","Wanted")]
+        with patch.object(self.runner,"_sidebar_controls",return_value=ui), \
+                patch.object(bridge,"run_windows_ocr",return_value=lines) as ocr:
+            rows,info,_ = self.runner._sidebar_page(Mock(),(0,0,*shot.size),shot,
+                                                    ["Project","Other"],["Wanted"],project="Project",title="Wanted")
+            self.assertEqual(info["source"],"UIA + OCR")
+            self.assertEqual([p.name for p in rows],["Other"])
+            self.assertEqual(rows[0].threads[0].title,"Wanted")
+            ocr.assert_called_once()
+
+    def test_multiple_live_editors_never_pick_one_by_rank(self):
+        node = self._tree_node
+        fields = [node("EditControl","",(440,y,970,y+25)) for y in (735,805)]
+        win = node("WindowControl","",(0,0,1369,931),*fields)
+        state = core._scan_codex_ui_once(win)
+        self.assertTrue(state.multiple_editors)
+        self.assertIsNone(core.resolve_input_click_point(state,allow_fallback=True))
+        fields[0].IsOffscreen = True
+        state = core._scan_codex_ui_once(win)
+        self.assertFalse(state.multiple_editors)
+        self.assertIs(state.input_control,fields[1])
+        self.assertEqual(core.resolve_input_click_point(state)[-1],"uia-edit")
+
+    def test_visible_network_status_takes_precedence_over_ocr(self):
+        node = self._tree_node
+        win = node("WindowControl","",(0,0,1369,931),
+                   node("StatusBarControl","正在重新连接",(440,680,970,710)),
+                   node("EditControl","",(440,810,970,840)))
+        with patch.object(core,"locate_composer_visually",return_value=(None,Image.new("RGB",(1369,931)))), \
+                patch.object(bridge,"run_windows_ocr",side_effect=AssertionError) as ocr:
+            self.assertTrue(core.scan_codex_ui(win,check_network_ocr=True).network_warning)
+            ocr.assert_not_called()
+
+    def test_localized_mode_and_project_bound_new_chat_controls(self):
+        node = self._tree_node
+        wr = (0,0,1369,931)
+        label = node("ButtonControl","切换模式，当前模式：Codex",(10,43,98,75))
+        button = node("ButtonControl","在 Project 中开始新聊天",(214,330,234,350))
+        heading = node("TextControl","我们应该在 Project 中做些什么？",(510,350,850,386))
+        heading.GetPropertyValue.return_value = "heading"
+        win = node("WindowControl","",wr,label,button,heading)
+        project = bridge.SidebarProject("Project",(8,325,242,355),(125,340))
+        with patch.object(core.auto,"WalkControl",return_value=[(label,19)]), \
+                patch.object(core,"run_windows_ocr") as ocr,patch.object(core,"verify_new_chat_project_via_ocr") as fallback:
+            self.assertEqual(self.runner._navigation_items(win,wr)[0][0],"codex")
+            self.assertEqual(self.runner._nav_label("切换模式，当前模式：ChatGPT"),"chatgpt")
+            self.assertEqual(self.runner._project_compose_control(win,wr,project,260),(224,340))
+            self.assertTrue(self.runner._new_chat_bound(win,wr,None,"Project"))
+            self.assertFalse(self.runner._new_chat_bound(win,wr,None,"Pro"))
+            fallback.assert_not_called()
+            ocr.assert_not_called()
+            button.Name = "在 Project2 中开始新聊天"
+            with self.assertRaises(mi.InstanceWindowError):
+                self.runner._project_compose_control(win,wr,project,260)
+
+    def test_incomplete_editor_preserves_ocr_warning_fallback(self):
+        shot = Image.new("RGB",(1280,764))
+        win = self._tree_node("WindowControl","",(0,0,*shot.size))
+        with patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
+                patch.object(core,"conversation_locked_via_ocr",return_value=True) as check, \
+                patch.object(core,"find_bottom_toolbar_anchor_via_ocr",return_value=None):
+            state = core.scan_codex_ui(win,check_network_ocr=True)
+            self.assertTrue(state.conversation_locked)
+            check.assert_called_once_with(shot)
 
     def test_complete_pinned_or_folder_miss_does_not_sweep_entire_list(self):
         shot = Image.new("RGB",(1280,764))
@@ -1564,12 +1675,13 @@ class SchedulingTests(Sandbox):
                 patch.object(core,"get_rect_tuple",side_effect=lambda c: (15,250,180,286) if c is visible else
                              (600,250,810,283) if c is wrong else wr),patch.object(core,"focus_window",return_value=True), \
                 patch.object(core,"pyautogui") as ui,patch.object(core,"locate_composer_visually",return_value=(None,shot)), \
-                patch.object(bridge,"run_windows_ocr",return_value=[]),patch.object(core.auto,"WalkControl") as walk, \
+                patch.object(bridge,"run_windows_ocr",return_value=[]), \
                 patch.object(core,"load_codex_local_projects",return_value=[local]):
-            walk.return_value = [(wrong,1),(hidden,2)]
-            self.assertIsNone(self.runner._locate_project_in_sidebar(Mock(),"A")[0])
-            walk.return_value = [(visible,1)]
-            self.assertEqual(self.runner._locate_project_in_sidebar(Mock(),"A")[0].name,"A")
+            win = Mock()
+            win.GetChildren.return_value = [wrong,hidden]
+            self.assertIsNone(self.runner._locate_project_in_sidebar(win,"A")[0])
+            win.GetChildren.return_value = [visible]
+            self.assertEqual(self.runner._locate_project_in_sidebar(win,"A")[0].name,"A")
             self.assertFalse(ui.mock_calls)
 
     def test_thread_below_fold_one_notch(self):
@@ -1881,7 +1993,7 @@ class SchedulingTests(Sandbox):
             with self.assertRaises(core.TaskStoppedError):
                 self.runner.run(cfg)
             self.assertEqual(select.call_count,2)
-            self.assertTrue(select.call_args.kwargs["prefer_controls"])
+            self.assertEqual([c.kwargs["max_scroll_pages"] for c in select.call_args_list],[72,4])
             send.assert_not_called()
             self.assertFalse(ui.mock_calls)
             self.assertEqual(len(self.runner.get_prompt_queue()),1)
@@ -1918,7 +2030,7 @@ class SchedulingTests(Sandbox):
             self.assertEqual(self.runner.run(cfg),0)
             launch.assert_called_once()
             self.assertEqual([c.kwargs["expected_id"] for c in select.call_args_list],["t","t"])
-            self.assertTrue(select.call_args.kwargs["prefer_controls"])
+            self.assertEqual([c.kwargs["max_scroll_pages"] for c in select.call_args_list],[72,4])
             send.assert_called_once()
             self.assertEqual(self.runner.get_prompt_queue(),[])
             self.assertFalse(ui.mock_calls)
