@@ -1,13 +1,13 @@
 [Setup]
 AppId=CodexAutoRunner
 AppName=CodexAutoRunner
-AppVersion=2.0.9
+AppVersion=2.0.10
 DefaultDirName={localappdata}\Programs\CodexAutoRunner
 DefaultGroupName=CodexAutoRunner
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-OutputBaseFilename=CodexAutoRunner-Setup-v2.0.9
+OutputBaseFilename=CodexAutoRunner-Setup-v2.0.10
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern

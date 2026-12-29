@@ -17,6 +17,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Optional
 
@@ -498,6 +499,34 @@ def normalize_ocr_text(text: str, strip_icon_prefix: bool = False) -> str:
 def project_key(name: str) -> str:
     # OCR may insert spaces between adjacent CJK and ASCII characters.
     return normalize_ocr_text(name).casefold()
+
+
+def project_ocr_similarity(visible: str, target: str, names: list[str]) -> float:
+    """Rank an OCR label for navigation only. Never alias database or queue keys."""
+    def compact(s):
+        return "".join(project_key(s).split())
+
+    def score(a, b):
+        return SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+    want, seen = compact(target), compact(visible)
+    if (min(len(want), len(seen)) < 5 or max(len(want), len(seen)) > 180
+            or abs(len(want) - len(seen)) > 2 or visible.startswith("__")
+            or re.findall(r"\d+", want) != re.findall(r"\d+", seen)):
+        return 0.0
+    match = score(want, seen)
+    if match < 0.80:
+        return 0.0
+    keys = [compact(n) for n in names if n]
+    if keys.count(want) != 1:
+        return 0.0
+    for other in keys:
+        if other == want:
+            continue
+        if (other == seen or score(want, other) >= 0.75 or score(seen, other) >= min(0.75, match - 0.12)
+                or (min(len(want), len(other)) >= 4 and (want.startswith(other) or other.startswith(want)))):
+            return 0.0
+    return match
 
 
 def title_key(title: str) -> str:
@@ -1550,6 +1579,15 @@ def read_header(window_shot: Image.Image, box=None, *, known_titles=None, cache=
         for height in sizes:
             tile = _scale_glyphs(glyphs, height)
             tiles[natural, tile.size] = tile
+        if natural and glyphs.height <= 16 and np.median(np.asarray(crop.convert("L"))) < 128:
+            # For small antialiased CJK strokes, reversing the polarity can
+            # erase a stroke. Keep original dark pixels in the same batch.
+            dark = ImageOps.invert(glyphs)
+            for height in (32, 36, 38, 40):
+                for ratio in (1.15, 1.25, 1.35):
+                    size = (round(height * dark.width / dark.height * ratio), height)
+                    if 0 < size[0] <= 2400:
+                        tiles["dark", size] = dark.resize(size, Image.Resampling.LANCZOS)
     readings = _read_ocr_tiles([(0, tile) for tile in tiles.values()], single_line=True).get(0, [])
     result = _resolve_header(readings, known_titles)
     known = {title_key(t) for t in known_titles or ()}
@@ -1670,6 +1708,13 @@ def _compact_sidebar_lines(shot, width, bar, names, titles, light=False):
             tiles.append((idx, _scale_glyphs(glyphs, 40)))
             if not light:
                 alternatives.append((idx, _scale_glyphs(glyphs, 20)))
+                # Small Latin letters in CJK labels can turn into punctuation
+                # after upscaling. Keep the native strokes as an independent read.
+                if glyphs.height < 20:
+                    alternatives.append((idx, glyphs))
+                    width_px = round(22 * 1.22 * glyphs.width / glyphs.height)
+                    if width_px <= 2400:
+                        alternatives.append((idx, glyphs.resize((width_px, 22), Image.Resampling.LANCZOS)))
         if light:
             # On white backgrounds enlarging antialiased strokes can merge
             # distinct glyphs. Also read the original colours at text sizes.
@@ -1693,6 +1738,11 @@ def _compact_sidebar_lines(shot, width, bar, names, titles, light=False):
     for name in names:
         known.setdefault("".join(project_key(name).split()), set()).add(name)
     title_keys = {project_key(t) for t in titles}
+    prefixes = {}
+    for title in titles:
+        key = title_key(title)
+        if len(key) >= 12:
+            prefixes.setdefault(key[:12], []).append((key, project_key(title)))
     readings = _read_ocr_tiles(tiles + alternatives)
     for idx in row_indices:
         variants = readings.get(idx, [])
@@ -1705,6 +1755,13 @@ def _compact_sidebar_lines(shot, width, bar, names, titles, light=False):
             matches.update(known.get("".join(key.split()), ()))
             if key in title_keys:
                 exact_titles[key] = candidate
+            else:
+                # Don't let a misread ellipsis from a resized tile replace
+                # the visible, uniquely identifying prefix from the panel.
+                visible = title_key(candidate)
+                for full, original_key in prefixes.get(visible[:12], ()):
+                    if full.startswith(visible):
+                        exact_titles.setdefault(original_key, candidate)
         # Resolve only whitespace introduced by OCR, never l -> 1 or a prefix.
         if len(matches) > 1 or len(exact_titles) > 1 or (matches and exact_titles):
             line.raw_text = line.clean_text = ""  # Require a visible UIA control.

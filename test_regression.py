@@ -988,7 +988,136 @@ class SchedulingTests(Sandbox):
                 patch.object(bridge,"_read_ocr_tiles",return_value={0:["demo"],1:["混排ABC"]}) as read:
             _,rows = bridge.parse_codex_sidebar_and_header(shot,0,0,["demo"],True,known_thread_titles=["混排ABC"])
             self.assertEqual([(p.name,[t.title for t in p.threads]) for p in rows],[("demo",["混排ABC"])])
-            self.assertEqual({t.height for i,t in read.call_args.args[0] if i==1},{20,40})
+            self.assertEqual({t.height for i,t in read.call_args.args[0] if i==1},{19,20,22,40})
+
+    def test_similarity_is_local_to_navigation_not_queue_identity(self):
+        desired, seen = "课程项目mod", "课程项目m 。 d"
+        self.assertNotEqual(bridge.project_key(seen), bridge.project_key(desired))
+        score = bridge.project_ocr_similarity(seen, desired, [desired, "unrelated"])
+        self.assertAlmostEqual(score, 6/7)
+        for near in (desired, "课程项目mod2", "课程项目mop", "课程项目", "课程项目m 。 d"):
+            self.assertFalse(bridge.project_ocr_similarity(seen, desired, [desired, near]))
+        for bad, name in (("testl","test1"),("test","tesl"),("工程模块1","工程模块2"),
+                          ("工程完整名","工程另外名"),("foo 1234","foo 123")):
+            self.assertFalse(bridge.project_ocr_similarity(bad, name, [name]))
+
+    def test_similar_folder_requires_unique_full_child_no_visible_conflict(self):
+        name, title = "课程项目mod", "完整的项目会话名称不能只核对开头"
+        child = bridge.SidebarThread(title, (40,210,190,230), (90,220))
+        folder = bridge.SidebarProject("课程项目m 。 d", (10,180,160,200), (80,190), [child])
+        def match(rows=None, requested=title, extra=(), controls=()):
+            return core._similar_project_row(rows or [folder],name,[name,"Other"],requested,
+                                             [title,*extra],controls,100)
+        self.assertIs(match()[0], folder)
+        self.assertIsNone(match(requested=""))
+        self.assertIsNone(match(extra=[title]))
+        self.assertIsNone(match([folder,folder]))
+        self.assertIsNone(match(controls=[bridge.OcrLine(10,80,160,100,"Other","Other")]))
+        self.assertIsNotNone(match(controls=[bridge.OcrLine(10,180,160,200,"Other","Other")]))
+        self.assertIsNone(match([folder,bridge.SidebarProject(name,(10,50,160,80),(60,65),[])]))
+        child.title = title[:12]
+        self.assertIsNone(match())
+        child.title = title
+        folder.name = "Other"
+        self.assertIsNone(match())
+
+    def test_fuzzy_navigation_no_scroll_and_wrong_final_heading_still_blocks(self):
+        name, title = "课程项目mod", "继续这个项目"
+        db = [bridge.LocalCodexProject("p",name,0,threads=[bridge.LocalCodexThread("t",title)])]
+        frame = self._title_frame()
+        child = bridge.SidebarThread(title,(35,630,159,654),(99,642))
+        row = bridge.SidebarProject("课程项目m 。 d",(15,600,118,621),(76,611),[child])
+        def parse(*a,**kw):
+            kw["diagnostics"].update(divider=260,width=260,known=False)
+            return "",[row]
+        self.runner._dispatch_guard = lambda: True
+        with patch.object(core,"load_codex_local_projects",return_value=db), \
+                patch.object(core,"_window_rect",return_value=(0,0,*frame.size)), \
+                patch.object(core,"focus_window",return_value=True),patch.object(self.runner,"_sleep"), \
+                patch.object(self.runner,"_foreground",return_value=True), \
+                patch.object(core,"locate_composer_visually",return_value=(None,frame)), \
+                patch.object(core,"parse_codex_sidebar_and_header",side_effect=parse), \
+                patch.object(core.ImageGrab,"grab",side_effect=lambda bbox,**k: frame.crop(bbox)), \
+                patch.object(self.runner,"_sidebar_controls",return_value=[]), \
+                patch.object(self.runner,"_header_control",side_effect=["另一个项目",title]), \
+                patch.object(core,"pyautogui") as ui:
+            win = Mock(NativeWindowHandle=0)
+            self.assertFalse(self.runner._select_project_in_codex(win,name,title,expected_id="t"))
+            self.assertIn("标题控件",self.runner._target_issue)
+            self.assertTrue(self.runner._select_project_in_codex(win,name,title,expected_id="t"))
+            self.assertEqual(ui.click.call_count,2)
+            ui.click.assert_called_with(99,642)
+            ui.scroll.assert_not_called()
+            ui.press.assert_not_called()
+            ui.hotkey.assert_not_called()
+
+    def test_small_dark_header_preserves_original_polarity(self):
+        shot = Image.new("RGB",(500,300),(25,)*3)
+        shot.paste((223,)*3,(180,40,260,51))
+        def read(tiles,**kw):
+            dark = [tile for _,tile in tiles if tile.height==38 and tile.width>340]
+            self.assertTrue(dark)
+            self.assertTrue(kw["single_line"])
+            return {0:["易错标题","完整标题","完整标题"]}
+        with patch.object(bridge,"_read_ocr_tiles",side_effect=read):
+            self.assertEqual(bridge.read_header(shot,(180,32,260,60),known_titles=["完整标题"]),"完整标题")
+
+    def test_uniquely_clipped_panel_title_survives_bad_resized_ellipsis(self):
+        frame = self._title_frame()
+        full = "制作英文标题 StudioTools 演示"
+        prefix = "制作英文标题 StudioTools"
+        scale = 78/52
+        line = bridge.OcrLine(87,round(325*scale),381,round(343*scale),prefix+"..",prefix+"..")
+        with patch.object(bridge,"run_windows_ocr",return_value=[line]), \
+                patch.object(bridge,"_read_ocr_tiles",return_value={0:[prefix+"一"]}):
+            rows = bridge._compact_sidebar_lines(frame,389,52,[],[full])
+            self.assertEqual(rows[0].clean_text,prefix+"..")
+            self.assertTrue(bridge.matches_unique_title(rows[0].clean_text,full,[full]))
+            self.assertFalse(bridge.matches_unique_title(rows[0].clean_text,full,[full,prefix+"副本"]))
+
+    def test_physical_dpi_context_restores_on_error(self):
+        setter = Mock(side_effect=[None, 234, 123])
+        with patch.object(core.ctypes.windll.user32,"SetThreadDpiAwarenessContext",setter):
+            with self.assertRaisesRegex(ValueError,"probe"):
+                with core._physical_desktop():
+                    raise ValueError("probe")
+        self.assertEqual([c.args[0].value for c in setter.call_args_list],
+                         [core.ctypes.c_void_p(v).value for v in (-4,-3,234)])
+
+    def test_physical_frame_not_virtualized_uia_bounds(self):
+        win = Mock(NativeWindowHandle=123)
+        def get_frame(hwnd,kind,ptr,size):
+            self.assertEqual((hwnd.value,kind),(123,9))
+            r = ptr._obj
+            r.left,r.top,r.right,r.bottom = -1580,60,-213,989
+            return 0
+        with patch.object(core,"get_rect_tuple",return_value=(0,0,2050,1394)), \
+                patch.object(core.ctypes.windll.dwmapi,"DwmGetWindowAttribute",side_effect=get_frame) as dwm:
+            self.assertEqual(core._window_rect(win),(-1580,60,-213,989))
+            dwm.side_effect = None
+            dwm.return_value = 1
+            self.assertEqual(core._window_rect(win),(0,0,2050,1394))
+
+    def test_composer_failure_preserves_frame_for_navigation(self):
+        frame = self._title_frame()
+        with patch.object(core.ImageGrab,"grab",return_value=frame), \
+                patch.object(core,"locate_composer_visually_from_rgb",side_effect=ValueError):
+            self.assertEqual(core.locate_composer_visually((0,0,*frame.size)),(None,frame))
+
+    def test_empty_editor_and_unknown_folder_do_not_block_readable_frame(self):
+        frame = self._title_frame()
+        def parse(*args,**kw):
+            kw["diagnostics"].update(width=389,divider=389,chatgpt=False)
+            return "",[]
+        with patch.object(core,"_window_rect",return_value=(0,0,*frame.size)), \
+                patch.object(self.runner,"_foreground",return_value=True), \
+                patch.object(core,"locate_composer_visually",return_value=(None,frame)), \
+                patch.object(core,"parse_codex_sidebar_and_header",side_effect=parse), \
+                patch.object(self.runner,"_sidebar_controls",return_value=[]), \
+                patch.object(core,"load_codex_local_projects",return_value=[bridge.LocalCodexProject("p","A",0)]):
+            self.assertTrue(self.runner._sidebar_ready(Mock(),self.home))
+            with patch.object(core,"header_box",return_value=None):
+                self.assertFalse(self.runner._sidebar_ready(Mock(),self.home))
 
     def test_header_hit_test_checks_visibility_button_geometry_and_window(self):
         win = Mock(NativeWindowHandle=7)

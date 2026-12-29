@@ -14,8 +14,8 @@ from PyInstaller.archive.readers import CArchiveReader
 
 ROOT = Path(__file__).resolve().parent
 NAME = "CodexAutoRunner"
-ZIP = NAME + "-v2.0.9-Win64.zip"
-SETUP = NAME + "-Setup-v2.0.9.exe"
+ZIP = NAME + "-v2.0.10-Win64.zip"
+SETUP = NAME + "-Setup-v2.0.10.exe"
 BLOCKED = {"auth.json", "config.json", "accounts_store.json", "run.log", "runtime_instances.json",
            "config.toml", "_autostart_once", "codex_inspect_debug.png", ".env"}
 PATTERN = re.compile(rb"(?:eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{12,}|(?:rt|sk)-[a-zA-Z0-9_-]{30,})")

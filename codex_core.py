@@ -24,6 +24,7 @@ import re
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -71,6 +72,7 @@ from relayshift_bridge import (
     load_codex_local_projects,
     normalize_ocr_text,
     project_key,
+    project_ocr_similarity,
     matches_unique_title,
     title_key,
     read_header,
@@ -682,7 +684,7 @@ def find_codex_window(
 
 def _window_area(win) -> int:
     try:
-        l, t, r, b = get_rect_tuple(win)
+        l, t, r, b = _window_rect(win)
         return max(0, r-l) * max(0, b-t)
     except Exception:
         return 0
@@ -761,6 +763,39 @@ class _WIN_RECT(ctypes.Structure):
 
 class _MONITOR_INFO(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("monitor", _WIN_RECT), ("work", _WIN_RECT), ("flags", ctypes.c_uint32)]
+
+
+@contextmanager
+def _physical_desktop():
+    # Tk has already fixed the process DPI at startup. Scope per-monitor
+    # awareness to the UI driver so UIA, GDI and cursor coordinates agree.
+    setter = getattr(ctypes.windll.user32, "SetThreadDpiAwarenessContext", None)
+    previous = None
+    if setter:
+        setter.restype = ctypes.c_void_p
+        previous = setter(ctypes.c_void_p(-4)) or setter(ctypes.c_void_p(-3))
+        if not previous:
+            raise InstanceWindowError("无法统一窗口和截屏的 DPI 坐标，已取消操作")
+    try:
+        yield
+    finally:
+        if previous:
+            setter(ctypes.c_void_p(previous))
+
+
+def _window_rect(win):
+    """Use the visible physical frame, excluding invisible resize borders."""
+    hwnd = getattr(win, "NativeWindowHandle", 0)
+    if isinstance(hwnd, int) and hwnd:
+        rect = _WIN_RECT()
+        try:
+            result = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                ctypes.c_void_p(hwnd), 9, ctypes.byref(rect), ctypes.sizeof(rect))
+            if result == 0 and rect.right > rect.left and rect.bottom > rect.top:
+                return rect.left, rect.top, rect.right, rect.bottom
+        except (AttributeError, OSError):
+            pass
+    return get_rect_tuple(win)
 
 
 def _centered_window(wr, wa, dpi=96):
@@ -1040,6 +1075,7 @@ def locate_composer_visually(
     wl, wt, wr, wb = win_rect
     if wr - wl < 300 or wb - wt < 250:
         return None, None
+    shot = None
     try:
         shot = ImageGrab.grab(bbox=(wl, wt, wr, wb), all_screens=True)
         rgb = np.array(shot.convert("RGB"))
@@ -1056,11 +1092,12 @@ def locate_composer_visually(
                 res.network_issue_ocr_text = net_txt
         return res, shot
     except Exception:
-        return None, None
+        # Losing a composer contour must not discard a readable sidebar.
+        return None, shot
 
 
 def _scan_codex_ui_once(win: auto.Control) -> CodexUIState:
-    win_rect = get_rect_tuple(win)
+    win_rect = _window_rect(win)
     wl, wt, wr, wb = win_rect
     ww = max(1, wr - wl)
     wh = max(1, wb - wt)
@@ -1517,6 +1554,31 @@ def continuation_thread(projects: list[LocalCodexProject], name: str, keyword: s
         if len(threads) != 1:
             return None
     return threads[0]
+
+
+def _similar_project_row(projects, target, names, title, titles, controls, top):
+    """Only navigate to an exact, globally unique child of one isolated OCR near-match."""
+    if not title or not matches_unique_title(title, title, titles):
+        return None
+    known = {project_key(n) for n in names}
+    if any(project_key(p.name) == project_key(target) for p in projects):
+        return None
+    if any(project_key(ln.clean_text) == project_key(target) for ln in controls):
+        return None
+    rows = [(p, t) for p in projects for t in p.threads if project_key(t.title) == project_key(title)]
+    if len(rows) != 1:
+        return None
+    row, child = rows[0]
+    if project_key(row.name) in known or not row.center[1] < child.center[1]:
+        return None
+    if any(project_key(ln.clean_text) in known and row.rect[1] <= top + ln.cy < child.center[1]
+           for ln in controls):
+        return None
+    score = project_ocr_similarity(row.name, target, names)
+    if not score or any(other is not row and project_ocr_similarity(other.name, target, names)
+                        for other in projects):
+        return None
+    return row, score
 
 
 def decide_instance_mode(
@@ -2043,7 +2105,7 @@ class CodexAutomationRunner:
 
     def switch_default_account(self, account_mgr, multi_mgr, account_id: str, backend: str, relay_dir: str) -> bool:
         """Manual switches share the dispatch lock with the queue, including other runner copies."""
-        with FileLock(Path.home() / ".codex_auto_runner" / "dispatch.lock", timeout=0), auto.UIAutomationInitializerInThread():
+        with FileLock(Path.home() / ".codex_auto_runner" / "dispatch.lock", timeout=0), _physical_desktop(), auto.UIAutomationInitializerInThread():
             if backend not in ("native", "cockpit") or not account_id:
                 raise RuntimeError("账号来源不明确，请刷新")
             relay = RelayShiftClient(relay_dir) if backend == "cockpit" else None
@@ -2140,7 +2202,7 @@ class CodexAutomationRunner:
             pass
         if (not menu and items) or (menu and any(i[0] == "codex" for i in items)):
             return items
-        if not self._foreground(win) or self._is_stopped() or get_rect_tuple(win) != wr:
+        if not self._foreground(win) or self._is_stopped() or _window_rect(win) != wr:
             return []
         try:
             shot = ImageGrab.grab(bbox=(left, top, left+width, top+height), all_screens=True)
@@ -2153,14 +2215,14 @@ class CodexAutomationRunner:
         return items
 
     def _restore_project_navigation(self, win) -> bool:
-        wr = get_rect_tuple(win)
+        wr = _window_rect(win)
         if wr[2]-wr[0] < 400 or wr[3]-wr[1] < 300 or not self._foreground(win):
             return False
 
         def click(item):
             if self._is_stopped():
                 raise TaskStoppedError()
-            if not self._foreground(win) or get_rect_tuple(win) != wr:
+            if not self._foreground(win) or _window_rect(win) != wr:
                 raise InstanceWindowError("恢复导航时窗口焦点或位置变化，已取消点击")
             pyautogui.click(item[2], item[3])
             self._sleep(0.45)
@@ -2240,7 +2302,7 @@ class CodexAutomationRunner:
         return False
 
     def _sidebar_ready(self, win, home) -> bool:
-        wr = get_rect_tuple(win)
+        wr = _window_rect(win)
         _, shot = locate_composer_visually(wr)
         if shot is None or not self._foreground(win):
             return False
@@ -2260,9 +2322,10 @@ class CodexAutomationRunner:
             rows = self._sidebar_controls(win, wr, info["width"], names, [])
             ready = any(project_key(row.clean_text) in keys and row.cy < (info.get("recent_y") or shot.height)
                         for row in rows)
-        # A window scrolled into Recents is ready for upward navigation, not for sending.
-        ready = ready or bool(info.get("divider") and info.get("recent_y"))
-        return ready and self._foreground(win) and get_rect_tuple(win) == wr
+        # A readable Codex frame is ready for navigation, not for sending.
+        # Do not require the same project OCR to succeed twice to reach UIA.
+        ready = ready or bool(info.get("divider") and (info.get("recent_y") or header_box(shot)))
+        return ready and self._foreground(win) and _window_rect(win) == wr
 
     def _ensure_codex_open(
         self,
@@ -2320,13 +2383,23 @@ class CodexAutomationRunner:
                                 self._sleep(0.6)
                                 render_scans = 0
                                 continue
-                        state = scan_codex_ui(win, retry_for_electron=False, with_visual=True)
-                        if (state.conversation_locked is True or state.input_control is not None
-                                or state.visual or state.ocr_input_point):
-                            return win, proc, exe or cached_exe
                         render_scans += 1
+                        try:
+                            state = scan_codex_ui(win, retry_for_electron=False, with_visual=True)
+                        except (TaskStoppedError, InstanceWindowError):
+                            raise
+                        except Exception as exc:
+                            # A stale accessibility node must not starve the independent frame check.
+                            reason = f"输入区扫描失败（{type(exc).__name__}）"
+                        else:
+                            if (state.conversation_locked is True or state.input_control is not None
+                                    or state.visual or state.ocr_input_point):
+                                return win, proc, exe or cached_exe
                         if render_scans >= 2 and self._sidebar_ready(win, handle.codex_home):
                             return win, proc, exe or cached_exe
+                        left, top, right, bottom = _window_rect(win)
+                        dpi = ctypes.windll.user32.GetDpiForWindow(win.NativeWindowHandle) if isinstance(win.NativeWindowHandle, int) else 0
+                        reason += f"（画面 {right-left}×{bottom-top}，DPI {dpi}，已检查 {render_scans} 次）"
             except (TaskStoppedError, InstanceWindowError):
                 raise
             except Exception as exc:
@@ -2376,6 +2449,7 @@ class CodexAutomationRunner:
         pinned_title: str = "",
         wanted_title: str = "",
         prefer_controls: bool = False,
+        continuation_title: str = "",
     ) -> tuple[Optional[SidebarProject], Optional[LocalCodexProject], str, list[SidebarProject]]:
         """
         在 Codex 左侧边栏定位目标项目，按可见行和实际滚动情况双向查找。
@@ -2392,7 +2466,7 @@ class CodexAutomationRunner:
 
         if not focus_window(win):
             return None, target_local, "", []
-        wr = get_rect_tuple(win)
+        wr = _window_rect(win)
         titles = [t.title for p in local_projects for t in p.threads]
         known_keys = {project_key(n) for n in known_names}
         desired = pinned_title or wanted_title
@@ -2418,7 +2492,7 @@ class CodexAutomationRunner:
             for page in range(max_scroll_pages + 1):
                 if self._is_stopped():
                     raise TaskStoppedError()
-                if not self._foreground(win) or get_rect_tuple(win) != wr:
+                if not self._foreground(win) or _window_rect(win) != wr:
                     return None, target_local, "", []
                 _, shot = locate_composer_visually(wr)
                 if shot is None:
@@ -2439,6 +2513,7 @@ class CodexAutomationRunner:
                 # Seeing *another* known folder says nothing about the target.
                 # Resolve the current screen through UIA before moving the wheel.
                 detected = target_rows(projects, desired)
+                controls = []
                 recent_frames += int(bool(info.get("recent_y")))
                 ambiguous_frames += int(len(detected) > 1)
                 if prefer_controls or len(detected) != 1 or not detected[0].threads:
@@ -2467,8 +2542,15 @@ class CodexAutomationRunner:
                             if accessible_info.get(key):
                                 info[key] = True
                         has_known = has_known or accessible_info["known"] or accessible_info["section"]
-                if not self._foreground(win) or get_rect_tuple(win) != wr or self._is_stopped():
+                if not self._foreground(win) or _window_rect(win) != wr or self._is_stopped():
                     return None, target_local, "", []
+                if continuation_title and not pinned_title and info.get("divider"):
+                    match = _similar_project_row(projects, proj_kw, known_names, continuation_title,
+                                                 titles, controls, wr[1])
+                    if match:
+                        row, score = match
+                        self.log(f"项目名相似度 {score:.0%}，无近似项目且会话行唯一匹配，继续核验顶部标题。", "INFO")
+                        return row, target_local, "", projects
                 if has_known or info.get("section") or info.get("recent_y"):
                     anchor_seen = True
                     empty_scans = 0
@@ -2517,7 +2599,7 @@ class CodexAutomationRunner:
                         return None, target_local, "", projects
                     break
                 previous = signature
-                if not self._foreground(win) or get_rect_tuple(win) != wr or self._is_stopped():
+                if not self._foreground(win) or _window_rect(win) != wr or self._is_stopped():
                     return None, target_local, "", []
                 wheel_y = y
                 if info.get("recent_y"):
@@ -2554,7 +2636,7 @@ class CodexAutomationRunner:
         local = load_codex_local_projects(codex_home)
         if not proj_kw or sum(project_key(p.name) == project_key(proj_kw) for p in local) != 1 or not focus_window(win):
             return False
-        wr = get_rect_tuple(win)
+        wr = _window_rect(win)
         w, h = wr[2] - wr[0], wr[3] - wr[1]
 
         _, shot0 = locate_composer_visually(wr)
@@ -2647,7 +2729,7 @@ class CodexAutomationRunner:
             click_x = wr[0] + icon_rel_x
             click_y = proj.center[1]
             self.log(f"悬停项目 {proj.name!r}，点击该行右侧「新建聊天」图标 @ ({click_x}, {click_y})", "INFO")
-            if not self._dispatch_guard() or get_rect_tuple(win) != wr:
+            if not self._dispatch_guard() or _window_rect(win) != wr:
                 raise RuntimeError("新建对话前窗口已变化")
             pyautogui.click(click_x, click_y)
             self._sleep(1.0)
@@ -2698,10 +2780,11 @@ class CodexAutomationRunner:
             return self._target_failed("会话标题不唯一，无法核实项目归属")
         pinned = title if thread.is_pinned else ""
         proj, local, _, _ = self._locate_project_in_sidebar(
-            win, target_project, max_scroll_pages, codex_home, pinned_title=pinned, prefer_controls=prefer_controls)
+            win, target_project, max_scroll_pages, codex_home, pinned_title=pinned, prefer_controls=prefer_controls,
+            continuation_title=title)
         if not proj and pinned:
             proj, local, _, _ = self._locate_project_in_sidebar(
-                win, target_project, max_scroll_pages, codex_home, prefer_controls=prefer_controls)
+                win, target_project, max_scroll_pages, codex_home, prefer_controls=prefer_controls, continuation_title=title)
         if proj is None or local is None:
             return self._target_failed("侧栏未定位到目标项目或置顶会话")
         if not proj.threads:
@@ -2710,13 +2793,13 @@ class CodexAutomationRunner:
             pyautogui.click(*proj.center)
             self._sleep(1.0)
             proj, _, _, _ = self._locate_project_in_sidebar(
-                win, target_project, max_scroll_pages, codex_home, prefer_controls=True)
+                win, target_project, max_scroll_pages, codex_home, prefer_controls=True, continuation_title=title)
             if not proj:
                 return self._target_failed("展开项目后未找到项目行")
         hits = [t for t in proj.threads if matches_unique_title(t.title, title, titles)]
         if not hits and proj.name != "__pinned__":
             proj, _, _, _ = self._locate_project_in_sidebar(
-                win, target_project, min(max_scroll_pages, 6), codex_home, wanted_title=title)
+                win, target_project, min(max_scroll_pages, 6), codex_home, wanted_title=title, continuation_title=title)
             if not proj:
                 return self._target_failed("侧栏项目已定位，但未找到目标会话行")
             hits = [t for t in proj.threads if matches_unique_title(t.title, title, titles)]
@@ -2801,7 +2884,7 @@ class CodexAutomationRunner:
     def _verify_destination(self, win: auto.Control, project: str) -> bool:
         if not project or not self._foreground(win):
             return self._target_failed("目标窗口不在前台或缺少项目")
-        wr = get_rect_tuple(win)
+        wr = _window_rect(win)
         _, shot = locate_composer_visually(wr)
         if shot is None:
             return self._target_failed("未能获取目标窗口画面")
@@ -2849,7 +2932,7 @@ class CodexAutomationRunner:
             valid, _ = verify_new_chat_project_via_ocr(shot, project)
             if not valid:
                 return self._target_failed("新对话页未显示正确的项目名")
-        if not self._foreground(win) or get_rect_tuple(win) != wr:
+        if not self._foreground(win) or _window_rect(win) != wr:
             return self._target_failed("确认标题时窗口焦点或位置发生变化")
         self._target_issue = ""
         return True
@@ -2910,7 +2993,7 @@ class CodexAutomationRunner:
         pt = resolve_input_click_point(state, single_line_bias=single_line_bias, allow_fallback=False)
         if pt is None:
             return None
-        if not self._foreground(win) or get_rect_tuple(win) != state.window_rect:
+        if not self._foreground(win) or _window_rect(win) != state.window_rect:
             return None
         x, y, src = pt
         pyautogui.click(x, y)
@@ -3208,7 +3291,7 @@ class CodexAutomationRunner:
         auto_hide_expired: bool = True,
     ) -> InspectReport:
         """执行全面自检：RelayShift 余额、本地工作态、Codex 窗口、边框按钮与侧边栏项目，不发送任何消息。"""
-        with auto.UIAutomationInitializerInThread():
+        with _physical_desktop(), auto.UIAutomationInitializerInThread():
             self.log("=== 开始自检与项目扫描（不会发送任何消息） ===", "INFO")
 
             work_st = get_codex_work_status(target_project=highlight_project, thread_keyword=thread_keyword)
@@ -3255,7 +3338,7 @@ class CodexAutomationRunner:
 
             self.log(f"已锁定 Codex 窗口: 进程={proc_name}, 标题={win.Name!r}", "SUCCESS")
             is_fg = focus_window(win)
-            wr = get_rect_tuple(win)
+            wr = _window_rect(win)
             self.log(f"窗口置顶状态: {'已置顶至最前' if is_fg else '尝试置顶中'} | 区域={wr}", "INFO")
 
             state = scan_codex_ui(win, retry_for_electron=False, with_visual=False)
@@ -3336,7 +3419,7 @@ class CodexAutomationRunner:
         """
         # Only one UI driver may manipulate the user's foreground and clipboard.
         with FileLock(Path.home() / ".codex_auto_runner" / "dispatch.lock", timeout=0), \
-                auto.UIAutomationInitializerInThread(), KeepAwake() as keeper:
+                _physical_desktop(), auto.UIAutomationInitializerInThread(), KeepAwake() as keeper:
             chat_mode = cfg.chat_mode if cfg.chat_mode in ("continue", "new_once", "new_always") else "continue"
             self.set_account_priority_order(cfg.account_priority_order)
             self.set_prompt_queue(
